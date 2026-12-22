@@ -1955,10 +1955,29 @@ R=$(RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"; h() { ssh_list_has "$@" 
     unset SSH_CONNECTION; ss() { echo "0 0 [::ffff:192.0.2.9]:22 [::ffff:203.0.113.7]:5555 users:((\"sshd\",pid=1,fd=4))"; }; echo; ssh_client_addr' 2>&1)
 [[ "$R" == $'1000111\n1110000\n203.0.113.7 192.0.2.9' ]] && ok "адреса в списках sshd, вид портов ufw, адрес клиента" || bad "списки и порты: $R"
 
+# Ключ не приклеивается к последней строке без перевода строки
+R=$(RH_LIB_ONLY=1 K="$KEY" bash -c 'source "'"$ROOT"'/setup.sh"; F="'"$KD"'/ak"; printf "ssh-ed25519 AAAAold old" > "$F"; key_append "$F" "$K"; key_append "$F" "$K"; grep -c . "$F"; grep -cxF "$K" "$F"' 2>&1)
+[[ "$R" == $'2\n1' ]] && ok "ключ дописывается отдельной строкой, даже если файл без перевода строки в конце" || bad "key_append: $R"
+R=$(sshrun 'RH_FULL_INSTALL=1; SSH_PUBLIC_KEY="ssh-ed25519 AAAAdrugoy"')
+grep -qx ИТОГ=СБОЙ <<< "$R" && same_as_before >/dev/null && ok "при установке без нового ключа в файле SSH не закрывается" || bad "нет нового ключа: $R"
+R=$(sshrun 'RH_FULL_INSTALL=1; SSH_PUBLIC_KEY=""')
+grep -qx ИТОГ=OK <<< "$R" && ok "ключ в ответах не задан — хватает рабочего ключа из файла" || bad "пустой ключ в ответах: $R"
+# Правило ufw для одного адреса — ещё не открытый порт, и откат его не трогает
+R=$(sshrun 'echo "45123/tcp ALLOW 10.0.0.1" >> "$D/ufw"')
+grep -qx ИТОГ=OK <<< "$R" && grep -q '^45123/tcp ALLOW Anywhere' "$KD/e/ufw" && ok "правило с адресом не считается открытым портом" || bad "ufw с адресом: $R"
+R=$(sshrun 'printf "22/tcp LIMIT Anywhere\nOpenSSH ALLOW Anywhere\n" > "$D/ufw"; sed -i s/2200/22/ "$D/main" "$D/live"')
+grep -q 'ufw delete limit 22/tcp' <<< "$R" && grep -q 'ufw delete allow OpenSSH' <<< "$R" && ok "подсказка закрывает и профиль OpenSSH, и правило limit" || bad "подсказка про старый порт: $R"
+R=$(RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"
+    systemctl() { [[ "$1" == show ]] && printf "Listen=0.0.0.0:2022 (Stream)\nListen=[::]:2022 (Stream)\n"; }
+    ss() { printf "%s\n" "LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))" "LISTEN 0 128 127.0.0.1:6010 0.0.0.0:* users:((\"sshd\",pid=2,fd=3))" "LISTEN 0 128 [::1]:6011 [::]:* users:((\"sshd\",pid=2,fd=3))" \
+        "LISTEN 0 128 *:9090 *:* users:((\"systemd\",pid=1,fd=3))" "LISTEN 0 128 0.0.0.0:111 0.0.0.0:* users:((\"rpcbind\",pid=3,fd=3),(\"systemd\",pid=1,fd=3))" "LISTEN 0 128 [::]:2022 [::]:* users:((\"systemd\",pid=1,fd=3))"; }
+    sshd_ports public | tr "\n" " "; [[ -n "$(ssh_port_foreign 9090)" && -z "$(ssh_port_foreign 2022)$(ssh_port_foreign 22)" ]] && echo ЧУЖОЙ' 2>&1)
+[[ "$R" == "22 2022 ЧУЖОЙ" ]] && ok "чужие сокеты systemd и локальные порты не принимаются за SSH" || bad "sshd_ports: $R"
+
 # comp_ufw: отказ одного правила виден; без порта SSH фаервол не включается
 ufwrun() { RH_LIB_ONLY=1 bash -c '
     source "'"$ROOT"'/setup.sh"; SETUP_LOG=/dev/null; PANEL_IP=198.51.100.9; MONITOR_IP=198.51.100.9; SSH_PORT=45123; UFW_EXTRA_PORTS="8443/tcp плохо"
-    sed() { :; }; sshd() { :; }; current_sshd_ports() { :; }; torrent_rules_apply() { :; }; rkn_rules_reapply() { :; }; torrent_rules_count() { echo 6; }
+    sed() { :; }; sshd() { :; }; sshd_ports() { :; }; torrent_rules_apply() { :; }; rkn_rules_reapply() { :; }; torrent_rules_count() { echo 6; }
     S=inactive; ufw() { [[ "$*" == *"'"$1"'"* && "$*" != status ]] && return 1; case "$*" in "--force enable") S=active ;; status) echo "Status: $S" ;; esac; return 0; }
     if comp_ufw; then echo ИТОГ=OK; else echo "ИТОГ=СБОЙ $S"; fi' 2>&1; }
 R=$(ufwrun 'allow плохо'); grep -q 'часть правил не принята: allow плохо' <<< "$R" && grep -qx 'ИТОГ=СБОЙ active' <<< "$R" && ok "непринятое правило ufw видно в итоге" || bad "comp_ufw, плохое правило: $R"

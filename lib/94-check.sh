@@ -22,8 +22,7 @@ rhc_fix()  { local f; for f in ${rhc_fixes[@]+"${rhc_fixes[@]}"}; do [[ "$f" == 
 
 # Порты, на которых сейчас слушает SSH. При socket-активации слушателем
 # выступает systemd, поэтому его тоже засчитываем.
-rhc_ports()     { ss -H -ltnp 2>/dev/null | grep -E 'users:\(\("(sshd|systemd)"' \
-                  | awk '{print $4}' | sed 's/.*://' | sort -un; return 0; }
+rhc_ports()     { sshd_ports public; return 0; }
 rhc_listening() { ss -H -ltn 2>/dev/null | awk '{print $4}' | sed 's/.*://' | sort -un; return 0; }
 rhc_hasport()   { grep -qx "$1" <<< "$(rhc_listening)"; }
 rhc_perm()      { stat -c '%a' "$1" 2>/dev/null || echo "?"; }
