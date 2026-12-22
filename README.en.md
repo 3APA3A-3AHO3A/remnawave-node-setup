@@ -65,3 +65,5 @@ Choose item 1 (install the node) and answer the questions. If unsure, press Ente
 | [Updating](docs/en/update.md) | The node, the script, the system |
 | [Troubleshooting](docs/en/troubleshooting.md) | Common problems |
 | [Development](docs/en/development.md) | Modules, build, tests |
+
+License: [MIT](LICENSE).
