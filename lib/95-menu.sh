@@ -36,7 +36,55 @@ comp_agent_menu() {
 }
 
 # Пункт 8 делает два шага подряд — оборачиваем, чтобы тоже шло через menu_step
-comp_user_and_ssh() { comp_user && comp_ssh; }
+comp_user_and_ssh() {
+    local rc=0 was="$SSH_PORT"
+    SSH_PARAMS_ASKED=""   # выбран пункт меню — спрашиваем заново, даже второй раз за запуск
+    comp_user || rc=1
+    # В меню нет итогового отчёта: сгенерированный пароль показываем здесь
+    if [[ "$ADMIN_PASS_SOURCE" == generated && -n "$ADMIN_PASS" ]]; then
+        ui_kv "пароль $ADMIN_USER" "$ADMIN_PASS"
+        ui_warn "сохраните его: показан один раз, нужен для аварийной консоли хостера"
+        ADMIN_PASS=""; ADMIN_PASS_SOURCE="kept"
+    fi
+    if [[ "$rc" == 0 ]] && comp_ssh; then return 0; fi
+    SSH_PORT="$was"       # порт не сменился — и запоминать новый нельзя
+    return 1
+}
+
+# Порт или диапазон, который примет ufw: 8443, 8443/tcp, 1000:2000/udp
+ufw_port_spec() {
+    [[ "$1" =~ ^([0-9]+)(:([0-9]+))?(/(tcp|udp))?$ ]] || return 1
+    local a="${BASH_REMATCH[1]}" b="${BASH_REMATCH[3]}" proto="${BASH_REMATCH[5]}"
+    ssh_port_number "$a" || return 1
+    [[ -z "$b" ]] && return 0
+    ssh_port_number "$b" && (( a < b )) && [[ -n "$proto" ]] && return 0
+    return 1
+}
+
+# Пункт 5 пишет правила ufw заново. Чужие правила сброс удалит — спрашиваем
+comp_ufw_menu() {
+    local own ans ports p bad
+    own=$(ufw_foreign_rules)
+    if [[ -n "$own" ]]; then
+        echo "  В ufw есть правила, добавленные не установщиком. Сброс их удалит:"
+        sed 's/^/    /' <<< "$own"
+        echo "  Порты из ответа ниже откроются для всех адресов. Правила с «from» после"
+        echo "  сброса верните командами из этого списка."
+        while true; do
+            read -ep "  Какие порты оставить открытыми, через пробел, например 8443/tcp 8443/udp (минус — никакие) [${UFW_EXTRA_PORTS:-никакие}]: " ports || ports=""
+            bad=""
+            [[ "$ports" == "-" ]] && break
+            for p in $ports; do ufw_port_spec "$p" || bad+=" $p"; done
+            [[ -z "$bad" ]] && break
+            ui_warn "не похоже на порт:$bad"
+        done
+        read -ep "  Сбросить и записать правила заново? [y/N]: " ans || ans=""
+        [[ "$ans" =~ ^[Yy]$ ]] || { echo "  Отменено, ничего не менял."; return 0; }
+        if [[ "$ports" == "-" ]]; then UFW_EXTRA_PORTS=""
+        elif [[ -n "$ports" ]]; then UFW_EXTRA_PORTS="$ports"; fi
+    fi
+    comp_ufw
+}
 
 # Диагностика из меню. Обязательно в подоболочке и обязательно внутри "if":
 # rh_check штатно возвращает 1, когда нашла проблемы, и снимает себе set -e.
@@ -135,7 +183,7 @@ components_menu() {
              2) menu_step "Docker"               comp_docker ;;
              3) menu_step "Нода (передеплой)"    comp_node_menu ;;
              4) menu_step "Сайт и сертификат" comp_web_menu ;;
-             5) menu_step "UFW + торренты"       comp_ufw ;;
+             5) menu_step "UFW + торренты"       comp_ufw_menu ;;
              6) menu_step "Sysctl-тюнинг"        comp_sysctl ;;
              7) menu_step "Swap"                 comp_swap ;;
              8) menu_step "Юзер + SSH-харденинг" comp_user_and_ssh ;;

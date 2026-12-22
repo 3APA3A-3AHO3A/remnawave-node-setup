@@ -334,17 +334,18 @@ rh_check() {
     rhc_sect "Фаервол"
     # ----------------------------------------------------------------------
     local rhc_p rhc_ipv6
-    if ufw status 2>/dev/null | head -1 | grep -q 'active'; then
+    if ufw_active; then
+        local rhc_ufw; rhc_ufw=$(LC_ALL=C ufw status 2>/dev/null || true)
         rhc_ok "ufw включён"
         for rhc_p in $(rhc_ports); do
-            if ufw status 2>/dev/null | grep -qE "(^| )$rhc_p/tcp"; then
+            if grep -qE "^$rhc_p(/tcp)?[[:space:]].*(ALLOW|LIMIT)" <<< "$rhc_ufw"; then
                 rhc_ok "SSH-порт $rhc_p открыт в ufw"
             else
                 rhc_bad "SSH-порт $rhc_p НЕ открыт в ufw — после разрыва сессии не зайти"
-                rhc_fix "ufw: ufw limit $rhc_p/tcp"
+                rhc_fix "ufw: sudo ufw allow $rhc_p/tcp comment 'SSH'"
             fi
         done
-        if ufw status 2>/dev/null | grep -q "$rhc_np"; then
+        if grep -qE "^$rhc_np(/tcp)?[[:space:]].*ALLOW" <<< "$rhc_ufw"; then
             rhc_ok "порт ноды $rhc_np есть в правилах"
         else
             rhc_bad "порт ноды $rhc_np не открыт — панель не достучится"
@@ -357,9 +358,9 @@ rh_check() {
         local rhc_l rhc_closed=""
         while read -r rhc_l; do
             [[ -z "$rhc_l" ]] && continue
-            ufw status 2>/dev/null | grep -qE "^${rhc_l}([[:space:]]|$)" && continue
+            grep -qE "^${rhc_l}([[:space:]]|$)" <<< "$rhc_ufw" && continue
             # ufw allow 443 (без протокола) открывает и tcp, и udp
-            ufw status 2>/dev/null | grep -qE "^${rhc_l%/*}([[:space:]]|$)" && continue
+            grep -qE "^${rhc_l%/*}([[:space:]]|$)" <<< "$rhc_ufw" && continue
             rhc_closed+=" $rhc_l"
         done < <(ss -H -lntp 2>/dev/null | sed 's/^/tcp /' | grep -E 'users:\(\("(rw-core|xray)"' \
                  | awk '$5 ~ /^(0\.0\.0\.0|\*|\[::\]):/ {split($5,a,":"); print a[length(a)] "/" $1}' | sort -u)
@@ -707,9 +708,11 @@ rh_check() {
             rhc_pp=$(grep -m1 '^PANEL=' "$NODE_PULL_BIN" | cut -d= -f2)
             rhc_pport=$(grep -m1 '^PORT=' "$NODE_PULL_BIN" | cut -d= -f2)
             rhc_info "проверяю, пускает ли панель $rhc_pp ключ этой ноды..."
-            if ssh -p "${rhc_pport:-22}" -i "$NODE_PULL_DIR/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            # Не «ssh | head | grep -q» в условии: head закрывает канал после двух
+            # байт, и из-за pipefail удачный ответ выглядел бы отказом
+            if [[ $(ssh -p "${rhc_pport:-22}" -i "$NODE_PULL_DIR/key" -o IdentitiesOnly=yes -o BatchMode=yes \
                    -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$NODE_PULL_DIR/known_hosts" \
-                   -o ConnectTimeout=15 -o LogLevel=ERROR "$NODE_PULL_USER@$rhc_pp" 2>/dev/null | head -c 2 | grep -q .; then
+                   -o ConnectTimeout=15 -o LogLevel=ERROR "$NODE_PULL_USER@$rhc_pp" 2>/dev/null | head -c 2 | wc -c) -gt 0 ]]; then
                 rhc_ok "панель отдаёт набор этой ноде"
             else
                 rhc_bad "панель НЕ отдаёт набор: нет строки ключа на панели, сменился IP или ключ панели"
@@ -871,8 +874,10 @@ rh_check() {
         rhc_warn "unattended-upgrades не установлен"
         rhc_fix "автообновления: меню, пункт 2 -> 13"
     fi
-    rhc_sec=$(rhc_num "$(apt-get -s upgrade 2>/dev/null | grep -c '^Inst.*security')")
-    if [[ "$rhc_sec" -gt 0 ]]; then
+    local rhc_apt
+    if ! rhc_apt=$(apt-get -s upgrade 2>/dev/null); then
+        rhc_warn "не удалось узнать про обновления: apt-get -s upgrade завершился ошибкой"
+    elif rhc_sec=$(rhc_num "$(grep -c '^Inst.*security' <<< "$rhc_apt")"); [[ "$rhc_sec" -gt 0 ]]; then
         rhc_warn "ждут установки обновлений безопасности: $rhc_sec"
     else
         rhc_ok "обновления безопасности установлены"

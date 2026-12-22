@@ -44,6 +44,15 @@ web_render_site() {
 }
 
 web_render_site_base() {
+    # Чужие имена: обрываем TLS. nginx старше 1.19.4 так не умеет — ему нужен
+    # сертификат, поэтому закрываем соединение сразу после рукопожатия.
+    local note="# Чужие имена: обрываем TLS, сертификат не показываем" deny="    ssl_reject_handshake on;"
+    if ! nginx_can_reject_handshake; then
+        note="# Чужие имена: закрываем соединение без ответа (обрывать TLS умеет nginx с 1.19.4)"
+        deny="    ssl_certificate     $NGINX_SSL/fullchain.pem;
+    ssl_certificate_key $NGINX_SSL/privkey.pem;
+    return 444;"
+    fi
     cat <<EOF
 $NGINX_MARK
 # Сайт ноды: $STUB_NAMES
@@ -58,11 +67,11 @@ server {
     }
 }
 
-# Чужие имена: обрываем TLS, сертификат не показываем
+$note
 server {
     listen 127.0.0.1:$SELFSTEAL_PORT ssl http2 proxy_protocol default_server;
     server_name _;
-    ssl_reject_handshake on;
+$deny
 }
 
 server {
@@ -306,6 +315,8 @@ node_pull_key() {
 # чтобы человек сверил его с панелью.
 node_pull_known_hosts() {
     local kh="$NODE_PULL_DIR/known_hosts" host="[$PANEL_IP]:${PANEL_SSH_PORT:-$SSH_PORT}" line
+    # Для порта 22 ssh ищет ключ по голому адресу, без скобок и порта
+    [[ "${PANEL_SSH_PORT:-$SSH_PORT}" == 22 ]] && host="$PANEL_IP"
     if [[ -n "${PANEL_HOSTKEY:-}" ]]; then
         line="$host $(awk '{print $1, $2}' <<< "$PANEL_HOSTKEY")"
     else
@@ -336,6 +347,18 @@ node_pull_allowed() {
     ssh -p "${PANEL_SSH_PORT:-$SSH_PORT}" -i "$NODE_PULL_DIR/key" -o IdentitiesOnly=yes -o BatchMode=yes \
         -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$NODE_PULL_DIR/known_hosts" \
         -o ConnectTimeout=15 -o LogLevel=ERROR "$NODE_PULL_USER@$PANEL_IP" 2>/dev/null | head -c 2 | grep -q .
+}
+
+# Сертификат теперь не с панели: таймер выключаем, иначе он вернул бы её
+# сертификат и сайт поверх новых
+node_pull_off() {
+    [[ -f "$NODE_PULL_TIMER" ]] || return 0
+    systemctl is-enabled --quiet node-pull.timer 2>/dev/null \
+        || systemctl is-active --quiet node-pull.timer 2>/dev/null || return 0
+    systemctl disable --now node-pull.timer >>"$SETUP_LOG" 2>&1 || true
+    systemctl stop node-pull.service >>"$SETUP_LOG" 2>&1 || true
+    echo "  node-pull выключен: сертификат больше не берётся с панели."
+    return 0
 }
 
 comp_node_pull() {

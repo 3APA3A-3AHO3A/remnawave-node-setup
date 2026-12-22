@@ -93,6 +93,16 @@ comp_node() {
     validate_node_version
     echo ">>> Разворачивание Remnanode..."
     mkdir -p /opt/remnanode
+    # Прежний compose — в копию: в нём могли быть ручные правки
+    local compose=/opt/remnanode/docker-compose.yml bak=""
+    if [[ -s "$compose" ]]; then
+        mkdir -p "$RH_BACKUP_DIR"
+        bak="$RH_BACKUP_DIR/docker-compose.yml.$(date +%Y%m%d%H%M%S)"
+        if ! install -m 600 "$compose" "$bak"; then
+            echo "  [СБОЙ] не сохранить копию $compose — не переписываю его"
+            return 1
+        fi
+    fi
     cat <<EOF > /opt/remnanode/docker-compose.yml
 services:
   remnanode:
@@ -132,6 +142,10 @@ EOF
         for v in "${vols[@]}"; do
             echo "      - $v" >> /opt/remnanode/docker-compose.yml
         done
+    fi
+    if [[ -n "$bak" ]]; then
+        if cmp -s "$bak" "$compose"; then rm -f "$bak"
+        else echo "  docker-compose.yml изменился, прежний — в $bak"; fi
     fi
     node_dir_perms   # compose — 600 (внутри SECRET_KEY), владелец — $ADMIN_USER
     node_planned "передеплой ноды установщиком"

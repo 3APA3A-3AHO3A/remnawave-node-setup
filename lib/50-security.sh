@@ -11,7 +11,8 @@ comp_user() {
         echo "  [СБОЙ] SSH_PUBLIC_KEY не задан в конфиге"; return 1
     fi
     ask_ssh_params
-    ask_ssh_key
+    # Без рабочего ключа дальше нельзя: вход по паролю скоро закроется
+    ask_ssh_key || return 1
     echo ">>> Пользователь $ADMIN_USER..."
     if ! id "$ADMIN_USER" &>/dev/null; then
         adduser --disabled-password --gecos "" "$ADMIN_USER"
@@ -22,10 +23,14 @@ comp_user() {
         # Сам пароль сюда не печатаем: вывод шага целиком уходит в журнал
         # установки. Он показывается один раз — в итоге на экране.
         [[ "$ADMIN_PASS_SOURCE" == "generated" ]] && \
-            echo "  Пароль $ADMIN_USER сгенерирован — покажу один раз в итоге на экране."
+            echo "  Пароль $ADMIN_USER сгенерирован — покажу один раз на экране."
     else
         # Согласие на смену пароля уже получено в ask_admin_password
-        if [[ "$ADMIN_PASS_SOURCE" == "manual" && -n "$ADMIN_PASS" ]]; then
+        if [[ -n "${ADMIN_PASS_RESET:-}" && "$ADMIN_PASS_SOURCE" == "generated" ]]; then
+            ADMIN_PASS=$(openssl rand -base64 18)
+            echo "$ADMIN_USER:$ADMIN_PASS" | chpasswd
+            echo "  Новый пароль $ADMIN_USER сгенерирован — покажу один раз на экране."
+        elif [[ "$ADMIN_PASS_SOURCE" == "manual" && -n "$ADMIN_PASS" ]]; then
             echo "$ADMIN_USER:$ADMIN_PASS" | chpasswd
             echo "  Пароль пользователя $ADMIN_USER изменён."
         else
@@ -33,6 +38,7 @@ comp_user() {
             echo "  Пользователь $ADMIN_USER уже существует — пароль не трогаю."
         fi
     fi
+    ADMIN_PASS_RESET=""
     usermod -aG sudo "$ADMIN_USER"
 
     echo "$ADMIN_USER ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/90-$ADMIN_USER"
@@ -54,8 +60,9 @@ comp_user() {
     # установку: вход уже обеспечен основным ключом.
     [[ -n "${SSH_EXTRA_KEYS:-}" ]] && { add_keys_to_user "$ADMIN_USER" "$SSH_EXTRA_KEYS" || true; }
 
-    [[ -s "$H/.ssh/authorized_keys" ]] || { echo "  [СБОЙ] authorized_keys пуст"; return 1; }
+    ssh_login_key_present "$H/.ssh/authorized_keys" || { echo "  [СБОЙ] в authorized_keys нет рабочего ключа"; return 1; }
     echo "Пользователь готов."
+    return 0
 }
 
 # Порты, на которых СЕЙЧАС слушает именно sshd (а не кто попало).
@@ -86,15 +93,15 @@ ssh_daemon_active() {
 ssh_neutralize_conflicts() {
     local inc_line conflicts n
     inc_line=$(grep -nE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' \
-               /etc/ssh/sshd_config 2>/dev/null | head -1 | cut -d: -f1)
+               "$SSHD_MAIN" 2>/dev/null | head -1 | cut -d: -f1)
     [[ -z "$inc_line" ]] && return 0
     conflicts=$(awk -v n="$inc_line" \
-        'NR<n && /^[[:space:]]*(PermitRootLogin|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication)[[:space:]]/ {print NR}' \
+        'NR<n && /^[[:space:]]*(PermitRootLogin|PubkeyAuthentication|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication)[[:space:]]/ {print NR}' \
         "$SSHD_MAIN" 2>/dev/null)
     if [[ -n "$conflicts" ]]; then
-        cp -a /etc/ssh/sshd_config "/etc/ssh/sshd_config.bak.$(date +%Y%m%d%H%M%S)"
+        cp -a "$SSHD_MAIN" "$SSHD_MAIN.bak.$(date +%Y%m%d%H%M%S)"
         for n in $conflicts; do
-            sed -i "${n}s|^|# отключено харденингом remnawave-node-setup: |" /etc/ssh/sshd_config
+            sed -i "${n}s|^|# отключено харденингом remnawave-node-setup: |" "$SSHD_MAIN"
         done
         echo "  Выше Include нашлись строки, перебивавшие харденинг — закомментированы (строки: $(echo $conflicts | tr '\n' ' '))"
     fi
@@ -103,13 +110,13 @@ ssh_neutralize_conflicts() {
     # побеждает» действует между ними. Наш файл называется 01-hardening.conf,
     # значит всё, что сортируется раньше (00-*.conf и подобное), перебивает его.
     local f base
-    for f in /etc/ssh/sshd_config.d/*.conf; do
+    for f in "$(dirname "$SSH_HARDEN_FILE")"/*.conf; do
         [[ -e "$f" ]] || continue
         base=$(basename "$f")
         [[ "$base" < "$(basename "$SSH_HARDEN_FILE")" ]] || continue
-        grep -qE '^[[:space:]]*(PermitRootLogin|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication)[[:space:]]' "$f" || continue
+        grep -qE '^[[:space:]]*(PermitRootLogin|PubkeyAuthentication|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication)[[:space:]]' "$f" || continue
         cp -a "$f" "$f.bak.$(date +%Y%m%d%H%M%S)"
-        sed -i -E 's|^([[:space:]]*(PermitRootLogin\|PasswordAuthentication\|KbdInteractiveAuthentication\|ChallengeResponseAuthentication)[[:space:]])|# отключено харденингом remnawave-node-setup: \1|' "$f"
+        sed -i -E 's|^([[:space:]]*(PermitRootLogin\|PubkeyAuthentication\|PasswordAuthentication\|KbdInteractiveAuthentication\|ChallengeResponseAuthentication)[[:space:]])|# отключено харденингом remnawave-node-setup: \1|' "$f"
         echo "  $base читается раньше нашего файла и перебивал харденинг — строки закомментированы"
     done
     return 0
@@ -154,14 +161,195 @@ ssh_main_port_fix() {
     return 0
 }
 
-comp_ssh() {
-    ask_ssh_params
-    echo ">>> Харденинг SSH: порт $SSH_PORT, root закрыт..."
-    local H; H=$(getent passwd "$ADMIN_USER" 2>/dev/null | cut -d: -f6)
-    if [[ -z "$H" || ! -s "$H/.ssh/authorized_keys" ]]; then
-        echo "  [СБОЙ] У $ADMIN_USER нет SSH-ключа — харденинг отменён, иначе потеряете доступ."
+# Кто, кроме sshd, уже слушает порт $1 (пусто — свободен или занят самим sshd)
+ssh_port_foreign() {
+    ss -H -ltnp 2>/dev/null | awk -v p="$1" '
+        { n = split($4, a, ":") }
+        a[n] == p && $0 !~ /"(sshd|systemd)"/ { print ($6 == "" ? "неизвестный процесс" : $6); exit }'
+    return 0
+}
+
+# Снимок настроек sshd перед правкой. Откат по нему возвращает всё как было:
+# и прежний файл харденинга, и строки, которые правка закомментировала.
+ssh_snapshot() {
+    SSH_SNAP=$(mktemp -d) || return 1
+    cp -a "$SSHD_MAIN" "$SSH_SNAP/main" || return 1
+    mkdir -p "$SSH_SNAP/d" "$(dirname "$SSH_HARDEN_FILE")" || return 1
+    cp -a "$(dirname "$SSH_HARDEN_FILE")/." "$SSH_SNAP/d/" || return 1
+    systemctl is-enabled --quiet ssh.socket 2>/dev/null && touch "$SSH_SNAP/socket"
+    systemctl is-enabled --quiet ssh.service 2>/dev/null && touch "$SSH_SNAP/service"
+    return 0
+}
+
+ssh_snapshot_drop() {
+    [[ -n "${SSH_SNAP:-}" ]] && rm -rf "$SSH_SNAP"
+    SSH_SNAP=""
+    return 0
+}
+
+# Вернуть прежние файлы; с «restart» — ещё и поднять sshd на прежнем порту
+ssh_rollback() {
+    local d; d=$(dirname "$SSH_HARDEN_FILE")
+    SSH_HARDENED=""; SSH_PENDING_REBOOT=""
+    cp -a "$SSH_SNAP/main" "$SSHD_MAIN"
+    find "$d" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+    cp -a "$SSH_SNAP/d/." "$d/"
+    if [[ "${1:-}" == restart ]]; then
+        systemctl daemon-reload >>"$SETUP_LOG" 2>&1 || true
+        if [[ -e "$SSH_SNAP/socket" ]]; then
+            [[ -e "$SSH_SNAP/service" ]] || systemctl disable ssh >>"$SETUP_LOG" 2>&1 || true
+            systemctl stop ssh >>"$SETUP_LOG" 2>&1 || true
+            systemctl enable --now ssh.socket >>"$SETUP_LOG" 2>&1 || true
+        else
+            systemctl restart ssh >>"$SETUP_LOG" 2>&1 || systemctl restart sshd >>"$SETUP_LOG" 2>&1 || true
+        fi
+    fi
+    # Правило, которое добавили ради нового порта, тоже убираем
+    if [[ -n "${SSH_UFW_ADDED:-}" ]]; then
+        ufw delete allow "$SSH_PORT/tcp" >>"$SETUP_LOG" 2>&1 || true
+        SSH_UFW_ADDED=""
+    fi
+    ssh_snapshot_drop
+    echo "         Прежние настройки SSH возвращены."
+    return 0
+}
+
+ufw_port_open() {
+    awk -v p="$1/tcp" -v b="$1" '($1 == p || $1 == b) && ($2 == "ALLOW" || $2 == "LIMIT") { f = 1 } END { exit !f }' \
+        <<< "$(LC_ALL=C ufw status 2>/dev/null || true)"
+}
+
+# Новый порт открываем в фаерволе ДО перезапуска sshd: наоборот — и сервер
+# слушал бы порт, до которого снаружи не дойти
+ssh_ufw_open() {
+    SSH_UFW_ADDED=""
+    ufw_active || return 0
+    ufw_port_open "$SSH_PORT" && return 0
+    if ! ufw allow "$SSH_PORT/tcp" comment 'SSH' >>"$SETUP_LOG" 2>&1 || ! ufw_port_open "$SSH_PORT"; then
+        echo "  [СБОЙ] порт $SSH_PORT не открылся в ufw — SSH не трогаю (см. $SETUP_LOG)"
         return 1
     fi
+    SSH_UFW_ADDED=1
+    echo "  Порт $SSH_PORT открыт в ufw."
+    return 0
+}
+
+# Порт в джейле sshd: иначе fail2ban банил бы на старом порту
+ssh_fail2ban_port() {
+    [[ -f "$FAIL2BAN_JAIL" ]] || return 0
+    if ! grep -q 'Общий образец для нод' "$FAIL2BAN_JAIL"; then
+        [[ -n "${RH_FULL_INSTALL:-}" ]] || echo "  [ВНИМАНИЕ] $FAIL2BAN_JAIL не наш — проверьте в нём порт sshd (нужен $SSH_PORT)"
+        return 0
+    fi
+    grep -qE "^port[[:space:]]*=[[:space:]]*${SSH_PORT}[[:space:]]*$" "$FAIL2BAN_JAIL" && return 0
+    sed -i -E "/^\[sshd\]/,/^\[/ s/^(port[[:space:]]*=[[:space:]]*).*/\1$SSH_PORT/" "$FAIL2BAN_JAIL"
+    if systemctl restart fail2ban >>"$SETUP_LOG" 2>&1; then
+        echo "  fail2ban следит за портом $SSH_PORT."
+    else
+        echo "  [ВНИМАНИЕ] fail2ban не перезапустился — меню, пункт 2 -> 12"
+    fi
+    return 0
+}
+
+# Почему учётка $1 не войдёт по ключу при нынешних файлах sshd. Пусто — войдёт.
+# Харденинг закрывает пароли и root, поэтому запрет, оставшийся в чужих
+# настройках (AllowUsers, другой файл ключей), означал бы потерю сервера.
+ssh_login_blocker() {
+    local user="$1" eff home shell v g ok addr laddr groups spec
+    IFS=: read -r _ _ _ _ _ home shell <<< "$(getent passwd "$user" 2>/dev/null)"
+    case "$shell" in */nologin|*/false) echo "у учётки оболочка $shell"; return 0 ;; esac
+    # Откуда и куда человек подключён сейчас: правила бывают с адресами. sudo
+    # убирает SSH_CONNECTION — тогда смотрим открытые соединения sshd
+    read -r addr laddr <<< "$(ssh_client_addr)"
+    # -C: с учётом блоков Match для этой учётки
+    spec="user=$user,host=${addr:-192.0.2.1},addr=${addr:-192.0.2.1},lport=$SSH_PORT"
+    [[ -n "$laddr" ]] && spec+=",laddr=$laddr"
+    eff=$(sshd -T -C "$spec" 2>/dev/null || sshd -T 2>/dev/null || true)
+    vals() { awk -v k="$1" '$1 == k { $1 = ""; print }' <<< "$eff"; }
+
+    [[ "$(vals pubkeyauthentication | tr -d ' ')" == no ]] && { echo "PubkeyAuthentication no"; return 0; }
+    v=$(vals authenticationmethods)
+    if [[ -n "${v// /}" && "$v" != *" any"* ]] && ! tr ' ' '\n' <<< "$v" | grep -qx publickey; then
+        echo "AuthenticationMethods$v"; return 0
+    fi
+    v=$(vals authorizedkeysfile)
+    if [[ -n "${v// /}" ]]; then
+        ok=""
+        for g in $v; do
+            g="${g//%h/$home}"; g="${g//%u/$user}"
+            [[ "$g" == .ssh/authorized_keys || "$g" == "$home/.ssh/authorized_keys" ]] && ok=1
+        done
+        [[ -n "$ok" ]] || { echo "AuthorizedKeysFile$v — ключ лежит в $home/.ssh/authorized_keys"; return 0; }
+    fi
+
+    groups=$(id -nG "$user" 2>/dev/null || true)
+    ssh_list_has deny "$addr" "$(vals denyusers)" "$user" && { echo "DenyUsers$(vals denyusers | tr -d '\n')"; return 0; }
+    ssh_list_has deny "$addr" "$(vals denygroups)" $groups && { echo "DenyGroups$(vals denygroups | tr -d '\n')"; return 0; }
+    v=$(vals allowusers)
+    [[ -n "$v" ]] && ! ssh_list_has allow "$addr" "$v" "$user" && { echo "AllowUsers$(tr -d '\n' <<< "$v") — добавьте $user"; return 0; }
+    v=$(vals allowgroups)
+    [[ -n "$v" ]] && ! ssh_list_has allow "$addr" "$v" $groups && { echo "AllowGroups$(tr -d '\n' <<< "$v") — добавьте группу учётки $user"; return 0; }
+    return 0
+}
+
+# «адрес клиента<пробел>адрес сервера» текущего входа по SSH; пусто — не узнать
+ssh_client_addr() {
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then
+        awk '{print $1, $3}' <<< "$SSH_CONNECTION"
+        return 0
+    fi
+    ss -Htnp state established 2>/dev/null | awk '/"sshd/ {
+        c = $4; s = $3
+        sub(/:[0-9]+$/, "", c); sub(/:[0-9]+$/, "", s); gsub(/[][]|::ffff:/, "", c); gsub(/[][]|::ffff:/, "", s)
+        print c, s; exit }' || true
+    return 0
+}
+
+# Есть ли в списке sshd хоть одно из имён: $1 — allow|deny, $2 — адрес клиента
+# (может быть пуст), $3 — шаблоны, $4… — имена. Шаблон «имя@адрес» с адресом,
+# который не сравнить (подсеть или клиент неизвестен), в разрешающем списке
+# засчитываем, в запрещающем — нет: напрасный отказ не лучше.
+ssh_list_has() {
+    local mode="$1" addr="$2" pats="$3" pat name host; shift 3
+    local -a list
+    read -r -d '' -a list <<< "$pats" || true
+    for pat in "${list[@]}"; do
+        for name in "$@"; do
+            # shellcheck disable=SC2053
+            [[ "$name" == ${pat%%@*} ]] || continue
+            [[ "$pat" == *@* ]] || return 0
+            host="${pat#*@}"
+            if [[ -z "$addr" || "$host" == */* ]]; then
+                [[ "$mode" == allow ]] && return 0
+                continue
+            fi
+            # shellcheck disable=SC2053
+            [[ "$addr" == $host ]] && return 0
+        done
+    done
+    return 1
+}
+
+comp_ssh() {
+    ask_ssh_params
+    SSH_HARDENED=""
+    echo ">>> Харденинг SSH: порт $SSH_PORT, root закрыт..."
+    local H; H=$(getent passwd "$ADMIN_USER" 2>/dev/null | cut -d: -f6)
+    if [[ -z "$H" ]] || ! ssh_login_key_present "$H/.ssh/authorized_keys"; then
+        echo "  [СБОЙ] У $ADMIN_USER нет рабочего SSH-ключа — харденинг отменён, иначе потеряете доступ."
+        return 1
+    fi
+    local busy old_ports
+    busy=$(ssh_port_foreign "$SSH_PORT")
+    if [[ -n "$busy" ]]; then
+        echo "  [СБОЙ] порт $SSH_PORT уже занят: $busy. SSH не тронут — выберите другой порт."
+        return 1
+    fi
+    sshd_rundir
+    old_ports=$(sshd -T 2>/dev/null | awk '/^port /{print $2}' || true)
+    ssh_snapshot || { echo "  [СБОЙ] не сохранить копию настроек sshd — SSH не трогаю"; ssh_snapshot_drop; return 1; }
+    ssh_ufw_open || { ssh_snapshot_drop; return 1; }
+
     # Без этой строки основной sshd_config вообще не читает каталог sshd_config.d:
     # наш файл лёг бы «в стол», sshd -t прошёл бы, а порт и root остались бы прежними.
     if ! grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "$SSHD_MAIN"; then
@@ -170,27 +358,56 @@ comp_ssh() {
         sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' "$SSHD_MAIN"
     fi
 
-    mkdir -p /etc/ssh/sshd_config.d
+    local d; d=$(dirname "$SSH_HARDEN_FILE")
     ssh_main_port_fix
     ssh_harden_render > "$SSH_HARDEN_FILE"
     chmod 644 "$SSH_HARDEN_FILE"
     # Облачные образы включают вход по паролю своими дроп-инами. Наш файл сортируется
     # первым и всё равно выигрывает, но глушим и их — на случай нестандартных имён.
     sed -i 's/^PasswordAuthentication/#PasswordAuthentication/' \
-        /etc/ssh/sshd_config.d/*cloudimg*.conf /etc/ssh/sshd_config.d/*cloud-init*.conf 2>/dev/null || true
+        "$d"/*cloudimg*.conf "$d"/*cloud-init*.conf 2>/dev/null || true
 
     ssh_neutralize_conflicts
 
-    sshd_rundir
-    sshd -t || {
-        echo "  [СБОЙ] sshd -t не прошёл — убираю свой файл, SSH не трогаю"
-        rm -f "$SSH_HARDEN_FILE"
+    if ! sshd -t; then
+        echo "  [СБОЙ] sshd -t не прошёл, sshd не перезапускал"
+        ssh_rollback
         return 1
-    }
+    fi
 
-    # Какой порт sshd возьмёт из конфига при следующем старте (читает файлы, не демон)
-    local want_port
-    want_port=$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}' || true)
+    # Что sshd возьмёт из файлов при следующем старте. Проверяем до перезапуска:
+    # если харденинг перебит чужим файлом, работающий sshd не трогаем вовсе.
+    local eff eff_root eff_pass
+    eff=$(sshd -T 2>/dev/null || true)
+    if ! grep -qx "port $SSH_PORT" <<< "$eff"; then
+        echo "  [СБОЙ] sshd не видит порт $SSH_PORT в своём конфиге — файл харденинга не читается."
+        ssh_rollback
+        return 1
+    fi
+    if ! grep -qE "^listenaddress .*:$SSH_PORT( |$)" <<< "$eff"; then
+        echo "  [СБОЙ] порт задан в ListenAddress и перебивает Port: $(awk '/^listenaddress /{print $2}' <<< "$eff" | tr '\n' ' ')"
+        echo "         Уберите порт из ListenAddress в $SSHD_MAIN или в $d и повторите."
+        ssh_rollback
+        return 1
+    fi
+    eff_root=$(awk '/^permitrootlogin /{print $2}' <<< "$eff")
+    eff_pass=$(awk '/^passwordauthentication /{print $2}' <<< "$eff")
+    if [[ "$eff_root" != "no" || "$eff_pass" != "no" ]]; then
+        echo "  [СБОЙ] харденинг перебит другими настройками: root=$eff_root, пароли=$eff_pass"
+        echo "         кто задаёт эти значения:"
+        grep -rniE '^[[:space:]]*(PermitRootLogin|PasswordAuthentication)' \
+            "$SSHD_MAIN" "$d" 2>/dev/null | head -5 | sed 's/^/           /' || true
+        ssh_rollback
+        return 1
+    fi
+
+    local why; why=$(ssh_login_blocker "$ADMIN_USER")
+    if [[ -n "$why" ]]; then
+        echo "  [СБОЙ] $ADMIN_USER не сможет войти по ключу: $why"
+        echo "         Поправьте это в $SSHD_MAIN или в $d и повторите."
+        ssh_rollback
+        return 1
+    fi
 
     # Socket-активация (Ubuntu 22.10+): порт держит systemd через ssh.socket,
     # sshd его вообще не открывает, и строка Port в конфиге игнорируется.
@@ -211,49 +428,54 @@ comp_ssh() {
         sleep 1
     done
 
-    if [[ -n "$ok" ]] && ssh_daemon_active; then
-        # Порт мог быть таким и до нас — это ничего не доказывает. Проверяем
-        # то, ради чего всё затевалось: закрыты ли root и вход по паролю.
-        local eff_root eff_pass
-        eff_root=$(sshd -T 2>/dev/null | awk '/^permitrootlogin /{print $2}')
-        eff_pass=$(sshd -T 2>/dev/null | awk '/^passwordauthentication /{print $2}')
-        if [[ "$eff_root" != "no" || "$eff_pass" != "no" ]]; then
-            echo "  [СБОЙ] порт применился, но харденинг — нет: root=$eff_root, пароли=$eff_pass"
-            echo "         кто задаёт эти значения:"
-            grep -rniE '^[[:space:]]*(PermitRootLogin|PasswordAuthentication)' \
-                /etc/ssh/sshd_config /etc/ssh/sshd_config.d/ 2>/dev/null | head -5 | sed 's/^/           /'
-            SSH_HARDENED=""
-            return 1
-        fi
-        SSH_HARDENED=1; SSH_PENDING_REBOOT=""
-        echo "  Проверено: sshd слушает порт $SSH_PORT, root и вход по паролю закрыты."
-        return 0
-    fi
-
     # Демон не работает вообще — это авария, откатываемся немедленно
-    if ! ssh_daemon_active; then
-        echo "  [СБОЙ] служба sshd не запущена после перезапуска. Откатываю харденинг."
-        rm -f "$SSH_HARDEN_FILE"
-        systemctl restart ssh >>"$SETUP_LOG" 2>&1 || systemctl restart sshd >>"$SETUP_LOG" 2>&1 || true
-        SSH_HARDENED=""; SSH_PENDING_REBOOT=""
+    if ! ssh_daemon_active || [[ -z "$(current_sshd_ports)" ]]; then
+        echo "  [СБОЙ] sshd не поднялся после перезапуска (см. $SETUP_LOG)."
+        ssh_rollback restart
         return 1
     fi
 
-    if [[ "$want_port" == "$SSH_PORT" ]] && [[ -n "$(current_sshd_ports)" ]]; then
+    SSH_HARDENED=1
+    ssh_snapshot_drop
+    ssh_fail2ban_port
+    if [[ -n "$ok" ]]; then
+        SSH_PENDING_REBOOT=""
+        echo "  Проверено: sshd слушает порт $SSH_PORT, root и вход по паролю закрыты."
+    else
         # Конфиг принят, но демон не перебиндился. Не откатываем — применится на ребуте,
-        # а UFW ниже оставит открытым и старый порт, чтобы не потерять доступ.
-        SSH_HARDENED=1; SSH_PENDING_REBOOT=1
+        # а UFW оставит открытым и старый порт, чтобы не потерять доступ.
+        SSH_PENDING_REBOOT=1
         echo "  [ВНИМАНИЕ] sshd принял конфиг (sshd -T показывает порт $SSH_PORT), но пока слушает старый порт."
         echo "             Новый порт заработает после перезагрузки. Старый порт останется открыт в UFW."
-        return 0
     fi
 
-    echo "  [СБОЙ] sshd не видит порт $SSH_PORT в своём конфиге (sshd -T показывает '${want_port:-?}')."
-    echo "         Значит файл харденинга не читается. Откатываю, чтобы не потерять доступ."
-    rm -f "$SSH_HARDEN_FILE"
-    systemctl restart ssh >>"$SETUP_LOG" 2>&1 || systemctl restart sshd >>"$SETUP_LOG" 2>&1 || true
-    SSH_HARDENED=""; SSH_PENDING_REBOOT=""
+    # При полной установке правила ufw пишутся заново следующим шагом; из меню
+    # старый порт закрывает человек — после того как проверит вход на новом
+    local p
+    if [[ -z "${RH_FULL_INSTALL:-}" ]] && ufw_active; then
+        for p in $old_ports; do
+            [[ "$p" == "$SSH_PORT" ]] && continue
+            ufw_port_open "$p" || continue
+            echo "  Прежний порт $p в ufw пока открыт. Не закрывая это окно, проверьте вход:"
+            echo "      ssh -p $SSH_PORT $ADMIN_USER@${SERVER_IP:-IP_СЕРВЕРА}"
+            echo "  Вошли — закройте старый: sudo ufw delete allow $p/tcp"
+        done
+    fi
+    return 0
+}
+
+# Одно правило ufw; неудачные копятся в UFW_FAILED
+ufw_try() {
+    ufw "$@" >>"$SETUP_LOG" 2>&1 && return 0
+    UFW_FAILED+="${UFW_FAILED:+; }$*"
     return 1
+}
+
+# Правила, которых установщик не создавал: сброс удалит их безвозвратно
+ufw_foreign_rules() {
+    ufw show added 2>/dev/null | grep -E '^ufw ' \
+        | grep -vE "comment '(SSH|HTTP|HTTPS|QUIC / Hysteria2|API panel|node_exporter|extra)'" || true
+    return 0
 }
 
 comp_ufw() {
@@ -286,29 +508,40 @@ comp_ufw() {
     sed -i 's|net/ipv4/icmp_echo_ignore_all=0|net/ipv4/icmp_echo_ignore_all=1|' /etc/ufw/sysctl.conf
     # Сброс ufw возвращает before.rules к заводскому — правила против торрентов
     # (и фильтра сетей, если она стоит) вписываем после сброса и до включения.
-    {
-        ufw --force reset
-        ufw default deny incoming
-        ufw default allow outgoing
-        # allow, а не limit: limit режет седьмое подключение за 30 секунд, и
-        # агенты с частыми короткими сессиями упирались в него. Перебор паролей
-        # всё равно невозможен (только ключи), а частых гостей банит fail2ban.
-        for p in $ssh_ports; do ufw allow "$p/tcp" comment 'SSH'; done
-        ufw allow 80/tcp comment 'HTTP'
-        ufw allow 443/tcp comment 'HTTPS'
-        ufw allow 443/udp comment 'QUIC / Hysteria2'
-        ufw allow from "$PANEL_IP" to any port "$NODE_PORT" proto tcp comment 'API panel'
-        ufw allow from "$mon" to any port 9100 proto tcp comment 'node_exporter'
-        for p in ${UFW_EXTRA_PORTS:-}; do ufw allow "$p" comment 'extra'; done
-    } >>"$SETUP_LOG" 2>&1
-    torrent_rules_apply || return 1
-    rkn_rules_reapply || return 1
-    ufw --force enable >>"$SETUP_LOG" 2>&1
-    if ! ufw status 2>/dev/null | head -1 | grep -q 'active'; then
+    UFW_FAILED=""
+    if ! ufw_try --force reset || ! ufw_try default deny incoming || ! ufw_try default allow outgoing; then
+        echo "  [СБОЙ] ufw не принял базовые настройки: $UFW_FAILED (см. $SETUP_LOG). Фаервол выключен."
+        return 1
+    fi
+    # allow, а не limit: limit режет седьмое подключение за 30 секунд, и
+    # агенты с частыми короткими сессиями упирались в него. Перебор паролей
+    # всё равно невозможен (только ключи), а частых гостей банит fail2ban.
+    for p in $ssh_ports; do ufw_try allow "$p/tcp" comment 'SSH' || true; done
+    if [[ -n "$UFW_FAILED" ]]; then
+        # Включить фаервол без порта SSH — потерять сервер
+        echo "  [СБОЙ] порт SSH не открылся: $UFW_FAILED (см. $SETUP_LOG). Фаервол оставлен выключенным."
+        return 1
+    fi
+    ufw_try allow 80/tcp comment 'HTTP' || true
+    ufw_try allow 443/tcp comment 'HTTPS' || true
+    ufw_try allow 443/udp comment 'QUIC / Hysteria2' || true
+    ufw_try allow from "$PANEL_IP" to any port "$NODE_PORT" proto tcp comment 'API panel' || true
+    ufw_try allow from "$mon" to any port 9100 proto tcp comment 'node_exporter' || true
+    for p in ${UFW_EXTRA_PORTS:-}; do ufw_try allow "$p" comment 'extra' || true; done
+    if ! torrent_rules_apply || ! rkn_rules_reapply; then
+        echo "  Фаервол оставлен выключенным."
+        return 1
+    fi
+    ufw --force enable >>"$SETUP_LOG" 2>&1 || true
+    if ! ufw_active; then
         echo "  [СБОЙ] ufw не включился (см. $SETUP_LOG)"
         return 1
     fi
     echo "  Правил против торрентов: $(torrent_rules_count)"
+    if [[ -n "$UFW_FAILED" ]]; then
+        echo "  [СБОЙ] фаервол включён, но часть правил не принята: $UFW_FAILED"
+        return 1
+    fi
     return 0
 }
 
@@ -398,7 +631,7 @@ add_keys_to_user() {
     while IFS= read -r k; do
         k=$(echo "$k" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
         [[ -z "$k" || "$k" == \#* ]] && continue
-        if ssh_key_valid "$k"; then
+        if ssh_key_line_valid "$k"; then
             grep -qxF "$k" "$H/.ssh/authorized_keys" || echo "$k" >> "$H/.ssh/authorized_keys"
         else
             echo "  [!] Строка не похожа на SSH-ключ, пропущена: ${k:0:40}..."

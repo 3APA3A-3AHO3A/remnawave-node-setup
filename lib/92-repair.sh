@@ -78,6 +78,7 @@ repair_node_pull() {
     systemctl enable --now node-pull.timer >>"$SETUP_LOG" 2>&1 || true
     if "$NODE_PULL_BIN"; then
         echo "  node-pull отработал."
+        cert_le_off   # сертификат уже с панели: прежний источник больше не нужен
         return 0
     fi
     echo "  [СБОЙ] node-pull не забрал набор: journalctl -t node-pull -n 5"
@@ -157,7 +158,7 @@ repair_build_plan() {
         repair_note "Уведомления — Telegram на этой ноде не настроен (пункт 2 -> 11)"
     fi
 
-    if [[ -f "$NODE_PULL_DIR/key" && -n "${PANEL_IP:-}" ]]; then
+    if [[ "$(cert_mode)" == panel && -f "$NODE_PULL_DIR/key" && -n "${PANEL_IP:-}" ]]; then
         repair_add repair_node_pull "node-pull" \
             "перезапишет скрипт и таймер node-pull (ключ ноды не меняется), включит таймер и заберёт набор"
     elif [[ "$(cert_mode)" == panel ]]; then

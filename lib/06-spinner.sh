@@ -28,7 +28,8 @@ ui_spin_start() {
     fi
     (
         local i=0 el lbl="$RH_SPIN_LABEL"
-        while :; do
+        # Сигнал Ctrl+C фоновый процесс не получает: смотрим, жив ли установщик
+        while kill -0 $$ 2>/dev/null; do
             el=$(( SECONDS - RH_SPIN_T0 ))
             [[ -n "$RH_SPIN_FILE" ]] && lbl=$(cat "$RH_SPIN_FILE" 2>/dev/null || printf '%s' "$lbl")
             printf '\r\033[K  %s%s%s  %s %s%5s%s' \
@@ -37,7 +38,8 @@ ui_spin_start() {
             i=$(( i + 1 ))
             sleep 0.12
         done
-    ) &
+        [[ -n "$RH_SPIN_FILE" ]] && rm -f "$RH_SPIN_FILE"
+    ) 9>&- &   # замок установщика (дескриптор 9) анимации не нужен
     RH_SPIN_PID=$!
     return 0
 }

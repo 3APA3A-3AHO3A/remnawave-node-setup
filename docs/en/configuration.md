@@ -11,7 +11,7 @@ Every line of the answers file. Sample: [config.example.conf](https://github.com
 | `PANEL_IP` | panel IP; port 2222 opens to it |
 | `REMNA_SECRET` | the node's `SECRET_KEY` from the panel |
 | `SERVER_LABEL` | node name in notifications, up to 48 characters |
-| `SSH_PUBLIC_KEY` | your public key |
+| `SSH_PUBLIC_KEY` | your public key, one line from the `.pub` file; the install does not start with an invalid key |
 | `STUB_NAMES` | site domain, several separated by spaces |
 
 ## Node and site
@@ -22,7 +22,7 @@ Every line of the answers file. Sample: [config.example.conf](https://github.com
 | `SITE_CONF` | — | path to your own nginx config on the server: [details](certificate.md#your-own-nginx-config) |
 | `CERT_MODE` | `panel` | `letsencrypt`, `panel` or `manual`: [details](certificate.md) |
 | `PANEL_HOSTKEY` | — | the panel server's SSH key, to skip comparing the fingerprint |
-| `PANEL_SSH_PORT` | same as `SSH_PORT` | the panel's SSH port for node-pull |
+| `PANEL_SSH_PORT` | same as `SSH_PORT`; 22 if that one is random | the panel's SSH port for node-pull |
 
 ## Access
 
@@ -30,7 +30,7 @@ Every line of the answers file. Sample: [config.example.conf](https://github.com
 |---|---|---|
 | `ADMIN_USER` | `admin` | account with sudo |
 | `ADMIN_PASS` | random | password for the emergency console |
-| `SSH_PORT` | random, 20000–59999 | SSH port |
+| `SSH_PORT` | random, 20000–59999 | SSH port; the node's own ports (80, 443, 2222 and others) are not accepted |
 | `SSH_EXTRA_KEYS` | — | more keys for the same account, one per line |
 | `AGENT_USER` | `claude` | name of the AI agent account |
 | `AGENT_SSH_KEYS` | — | agent keys; empty means no account |

@@ -54,3 +54,7 @@ Repair does not touch the firewall or the node's site and does not reboot.
 | Extra egresses | 1 WARP, 32 WARP watchdog, 26 warp-native, 27 Psiphon |
 | Notifications and monitoring | 11 Telegram, 29 proxy client, 31 metrics for monitoring |
 | Benchmarks | 17 bench.sh, 18 ipregion, 19 censorcheck, 9 Speedtest |
+
+Item 8 changes the SSH port: it opens the new port in the firewall and points fail2ban at it. The old port stays open until you check the login and close it with the command the script prints. If something fails, the previous SSH settings come back.
+
+Item 5 writes the ufw rules from scratch. If ufw has rules of your own, it lists them and asks before removing them.
