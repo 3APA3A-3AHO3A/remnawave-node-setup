@@ -63,3 +63,5 @@ sudo bash setup.sh
 | [Обновление](docs/ru/update.md) | Нода, скрипт, система |
 | [Если не работает](docs/ru/troubleshooting.md) | Частые проблемы |
 | [Разработка](docs/ru/development.md) | Модули, сборка, тесты |
+
+Лицензия: [MIT](LICENSE).
