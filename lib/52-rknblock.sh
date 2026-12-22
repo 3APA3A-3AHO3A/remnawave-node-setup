@@ -235,9 +235,36 @@ n4=$(grep -vc ':' "$TMP/nets"); n6=$(grep -c ':' "$TMP/nets")
   [ -f "$ALLOW" ] && tr -d '\r' < "$ALLOW" | awk '!/^[[:space:]]*(#|$)/ { print $1 }'
 } | sort -u | awk '{ print $1 " nomatch" }' > "$TMP/allow"
 
+# Но побеждает самая узкая запись: сеть из списка ВНУТРИ исключения nomatch не
+# перекрывает, и её адреса блокировались бы. Такие записи убираем.
+freed=0
+if [ -s "$TMP/allow" ]; then
+    if python3 - "$TMP/nets" "$TMP/allow" > "$TMP/nets.free" 2>/dev/null <<'PY'
+import ipaddress, sys
+def net(s):
+    try:
+        return ipaddress.ip_network(s, strict=False)
+    except ValueError:
+        return None
+allow = [n for n in (net(l.split()[0]) for l in open(sys.argv[2]) if l.strip()) if n]
+for line in open(sys.argv[1]):
+    n = net(line.strip())
+    if n and any(n.version == a.version and n.subnet_of(a) for a in allow):
+        continue
+    sys.stdout.write(line)
+PY
+    then
+        freed=$(( $(grep -c . "$TMP/nets") - $(grep -c . "$TMP/nets.free") ))
+        mv "$TMP/nets.free" "$TMP/nets"
+    else
+        log "нет python3: узкие сети внутри исключений не отсеяны"
+    fi
+fi
+
 cat "$TMP/nets" "$TMP/allow" > "$TMP/list"
 msg="сетей: IPv4 $n4, IPv6 $n6, исключений $(grep -c . "$TMP/allow")"
 [ -n "$EXTRA" ] && msg="$msg, запасных источников $extra_ok из $((extra_ok + extra_bad))"
+[ "$freed" -gt 0 ] && msg="$msg, снято ради исключений $freed"
 [ -s "$TMP/skipped" ] && msg="$msg, $(cat "$TMP/skipped")"
 
 if [ "$MODE" = --print ]; then
@@ -390,7 +417,7 @@ rkn_write_allow() {
 
 comp_rkn_block() {
     echo ">>> Фильтр сетей сканеров (ipset)..."
-    ufw status 2>/dev/null | head -1 | grep -q 'active' \
+    ufw_active \
         || { echo "  [СБОЙ] ufw не включён — сначала пункт 2 -> 5 (UFW + торренты)"; return 1; }
     apt-get "${APT_WAIT[@]}" install -y ipset >>"$SETUP_LOG" 2>&1 || true
     command -v ipset >/dev/null 2>&1 || { echo "  [СБОЙ] не удалось поставить ipset (см. $SETUP_LOG)"; return 1; }

@@ -85,6 +85,9 @@ detect_existing_setup() {
     # набор иначе молча вернул бы ноду на ядро из образа
     if [[ -z "${XRAY_FORK:-}" && -x "$XRAY_FORK_BIN" ]]; then XRAY_FORK="y"; fi
 
+    # Базы уже скачаны
+    if [[ -z "${GEODATA:-}" && -d "$GEODATA_DIR" ]] && geodata_present; then GEODATA="y"; fi
+
     # Метрики для мониторинга уже стоят
     if [[ -z "${INSTALL_MONITOR:-}" && -f "$EGRESSMON_CRON" ]]; then INSTALL_MONITOR="y"; fi
 
@@ -101,6 +104,12 @@ detect_existing_setup() {
         [[ "$v" =~ ^[0-9]+$ ]] && SSH_PORT="$v"
         SSH_PORT_DETECTED=1
     fi
+    # Учётка из сохранённых ответов верна, пока она есть и у неё наш файл sudo:
+    # иначе после смены имени вернулась бы старая, чей файл ближе по алфавиту
+    if [[ "${ADMIN_USER:-}" =~ ^[a-z_][a-z0-9_-]*$ && -f "$SUDOERS_DIR/90-$ADMIN_USER" ]] \
+       && id "$ADMIN_USER" &>/dev/null; then
+        ADMIN_USER_DETECTED=1
+    fi
     if [[ -z "${ADMIN_USER_DETECTED:-}" ]]; then
         # Скрипт пишет /etc/sudoers.d/90-<имя>; на нодах, настроенных руками,
         # файл назван просто по имени пользователя. Сначала ищем свой формат,
@@ -109,7 +118,7 @@ detect_existing_setup() {
         # (sudo их не читает) не в счёт.
         local f name
         v=""
-        for f in /etc/sudoers.d/90-* /etc/sudoers.d/*; do
+        for f in "$SUDOERS_DIR"/90-* "$SUDOERS_DIR"/*; do
             [[ -f "$f" ]] || continue
             name=$(basename "$f")
             case "$name" in README|91-*|*.*|*~) continue ;; esac

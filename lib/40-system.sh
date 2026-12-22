@@ -117,9 +117,12 @@ comp_packages() {
     { apt-get "${APT_WAIT[@]}" clean && apt-get "${APT_WAIT[@]}" update; } >>"$SETUP_LOG" 2>&1 || rc=$?
     if [[ $rc -eq 0 ]]; then
         ui_step_status "Пакеты: обновляю систему"
-        { apt-get "${APT_WAIT[@]}" -y upgrade
-          apt-get "${APT_WAIT[@]}" -y dist-upgrade
-          apt-get "${APT_WAIT[@]}" -y autoremove --purge; } >>"$SETUP_LOG" 2>&1 || rc=$?
+        # Сбой обновления установку не останавливает, но и не замалчивается:
+        # хватит ли пакетов, решает следующий шаг
+        { apt-get "${APT_WAIT[@]}" -y upgrade \
+          && apt-get "${APT_WAIT[@]}" -y dist-upgrade \
+          && apt-get "${APT_WAIT[@]}" -y autoremove --purge; } >>"$SETUP_LOG" 2>&1 \
+          || echo "  [ВНИМАНИЕ] система обновилась не полностью (см. $SETUP_LOG)"
     fi
     if [[ $rc -eq 0 ]]; then
         ui_step_status "Пакеты: ставлю нужное скрипту"

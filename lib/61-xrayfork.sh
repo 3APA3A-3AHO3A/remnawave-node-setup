@@ -313,8 +313,6 @@ xray_core_pick_tag() {
 # --force-recreate (RH_NODE_RECREATE). Сторожа предупреждает comp_node.
 comp_xray_fork_menu() {
     local RH_FORCE=1 RH_NODE_RECREATE=1 repo tag a
-    # Без local: выбор запоминается в install.conf (save_state после пункта меню)
-    XRAY_FORK=y
     if [[ -n "${NONINTERACTIVE:-}" ]]; then
         comp_xray_fork || return 1
     else
@@ -332,6 +330,9 @@ comp_xray_fork_menu() {
             xray_fork_fetch "$repo" "$tag" || return 1
         fi
     fi
+    # Без local: выбор запоминается в install.conf (save_state после пункта
+    # меню). Только теперь: отказ и сбой скачивания прежний выбор не меняют
+    XRAY_FORK=y
     comp_node || return 1
     echo "  В контейнере сейчас: Xray $(xray_fork_running_version)"
     return 0

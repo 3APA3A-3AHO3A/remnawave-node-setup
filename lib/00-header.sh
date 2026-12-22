@@ -66,6 +66,7 @@ NGINX_MARK="# remnawave-node-setup: конфиг ноды, перезаписы�
 # (sshd берёт первое встреченное значение). Переменной — для тестов.
 SSH_HARDEN_FILE="/etc/ssh/sshd_config.d/00-hardening.conf"
 SSHD_MAIN="/etc/ssh/sshd_config"
+SUDOERS_DIR="/etc/sudoers.d"
 UFW_BEFORE="/etc/ufw/before.rules"
 NODE_PORT="2222"        # порт, на который к ноде ходит панель
 WARP_PORT="6000"        # локальный прокси-порт Cloudflare WARP
@@ -204,8 +205,14 @@ if locale -a 2>/dev/null | grep -qix 'C\.UTF-*8'; then export LC_ALL=C.UTF-8; fi
 
 # Диагностика ничего не меняет — значит и лог прошлой установки не затирает
 if [[ -z "${RH_LIB_ONLY:-}" && "${1:-}" != "--check" ]]; then
-    : > "$SETUP_LOG" 2>/dev/null || SETUP_LOG="/tmp/node-setup.log"
-    # В лог попадает итоговый отчёт вместе с паролем учётки — 0644 тут не годится
+    # Журнал дописываем: причина прошлого сбоя нужна и после второго запуска.
+    # Больше 5 МБ — прежний уходит в .1
+    if [[ $(stat -c %s "$SETUP_LOG" 2>/dev/null || echo 0) -gt 5242880 ]]; then
+        mv -f "$SETUP_LOG" "$SETUP_LOG.1" 2>/dev/null || true
+    fi
+    { : >> "$SETUP_LOG"; } 2>/dev/null || SETUP_LOG="/tmp/node-setup.log"
+    { printf '\n########## ЗАПУСК %s ##########\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')" >> "$SETUP_LOG"; } 2>/dev/null || true
+    # В журнале настройки сервера — чужим читать незачем
     chmod 600 "$SETUP_LOG" 2>/dev/null || true
 fi
 

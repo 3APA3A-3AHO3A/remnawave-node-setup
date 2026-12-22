@@ -37,6 +37,25 @@ rkn_set_count() {
     return 0
 }
 
+# Включён ли ufw. Ровно «Status: active»: поиск подстроки «active» находит и
+# «Status: inactive». LC_ALL=C — вывод ufw переводится на язык системы.
+ufw_active() {
+    local s
+    s=$(LC_ALL=C ufw status 2>/dev/null || true)
+    grep -q '^Status: active' <<< "$s" && return 0
+    return 1
+}
+
+# Умеет ли nginx обрывать TLS для чужих имён (ssl_reject_handshake — с 1.19.4;
+# в Ubuntu 22.04 — 1.18). Версию не узнать — считаем, что умеет.
+nginx_can_reject_handshake() {
+    local v
+    v=$(nginx -v 2>&1 | grep -oE 'nginx/[0-9]+(\.[0-9]+)+' | head -1 | cut -d/ -f2 || true)
+    [[ -n "$v" ]] || return 0
+    [[ "$(printf '%s\n' 1.19.4 "$v" | sort -V | head -1)" == 1.19.4 ]] && return 0
+    return 1
+}
+
 # Строки правил против торрентов в before.rules ufw (сколько их там)
 torrent_rules_count() {
     local n

@@ -6,7 +6,7 @@ Start with diagnostics: they change nothing and name the menu item for each prob
 sudo bash setup.sh --check
 ```
 
-Full install log: `/var/log/node-setup.log`.
+Full install log: `/var/log/node-setup.log`. New runs are appended.
 
 ## I cannot log in over SSH
 

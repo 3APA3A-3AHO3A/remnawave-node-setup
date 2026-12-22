@@ -67,7 +67,7 @@ ask_secret() {
 # Как ноду зовут в Telegram и в строке ключа на панели: «Node 1».
 # Нужно всегда: по этому имени строка node-pull на панели отличается от других.
 validate_node_label() {
-    SERVER_LABEL=$(printf '%s' "${SERVER_LABEL:-}" | tr -d '"\\`$\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    SERVER_LABEL=$(printf '%s' "${SERVER_LABEL:-}" | tr -d "\"'"'\\`$\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
     [[ -n "$SERVER_LABEL" ]] && (( ${#SERVER_LABEL} <= 48 )) && return 0
     return 1
 }
@@ -258,10 +258,26 @@ validate_mtu() {
 # Проверяет, что строка — действительно публичный SSH-ключ.
 # Без этой проверки опечатка или обрезанный при копировании ключ приводит к тому,
 # что скрипт отключает вход по паролю и запирает сервер: ключ-то "непустой".
+SSH_KEY_RE='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+[A-Za-z0-9+/]+={0,3}([[:space:]].*)?$'
+SSH_KEY_OPT_RE='(restrict|(no-)?(agent-forwarding|port-forwarding|pty|user-rc|X11-forwarding|touch-required)|verify-required|(from|environment|expiry-time|permitopen|permitlisten|principals|tunnel)="[^"]*")'
+
+# Убрать пробелы, табуляции и переводы строк (в том числе из Windows) по краям
+trim_ws() {
+    local v="$1"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s' "$v"
+    return 0
+}
+
 ssh_key_valid() {
     local key="$1"
     [[ -z "$key" ]] && return 1
-    command -v ssh-keygen >/dev/null 2>&1 || return 0   # нечем проверить — не мешаем
+    # Ровно одна строка публичного ключа. Одного ssh-keygen -l мало: он принимает
+    # и приватный ключ, и строку с лишним словом впереди, а sshd её не примет.
+    [[ "$key" == *$'\n'* ]] && return 1
+    [[ "$key" =~ $SSH_KEY_RE ]] || return 1
+    command -v ssh-keygen >/dev/null 2>&1 || return 0   # вид строки уже проверен
     local tmp; tmp=$(mktemp)
     printf '%s\n' "$key" > "$tmp"
     if ssh-keygen -l -f "$tmp" >/dev/null 2>&1; then
@@ -270,19 +286,45 @@ ssh_key_valid() {
     rm -f "$tmp"; return 1
 }
 
+# Строка authorized_keys: ключ, перед которым могут стоять параметры sshd
+# (from="…", restrict, no-pty …)
+ssh_key_line_valid() {
+    local line="$1"
+    if [[ "$line" =~ ^$SSH_KEY_OPT_RE(,$SSH_KEY_OPT_RE)*[[:space:]]+(.+)$ ]]; then
+        line="${BASH_REMATCH[${#BASH_REMATCH[@]}-1]}"
+    fi
+    ssh_key_valid "$line"
+}
+
+# Есть ли в authorized_keys ($1) ключ, с которым человек действительно войдёт:
+# пустые и битые строки, комментарии и ключи «только одна команда» не в счёт
+ssh_login_key_present() {
+    local line
+    [[ -s "$1" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line=$(trim_ws "$line")
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        [[ "$line" == *command=\"* || "$line" == cert-authority* ]] && continue
+        ssh_key_line_valid "$line" && return 0
+    done < "$1"
+    return 1
+}
+
 ask_ssh_key() {
+    SSH_PUBLIC_KEY=$(trim_ws "${SSH_PUBLIC_KEY:-}")
     if [[ -z "${SSH_PUBLIC_KEY:-}" ]] && can_ask; then
         ui_info "после установки вход будет только по этому ключу"
         ui_info "нет ключа? на своём компьютере: ssh-keygen -t ed25519, затем скопируйте строку из файла id_ed25519.pub"
     fi
-    while ! ssh_key_valid "$SSH_PUBLIC_KEY"; do
+    while ! ssh_key_line_valid "$SSH_PUBLIC_KEY"; do
         if [[ -n "$SSH_PUBLIC_KEY" ]]; then
             echo -e "\e[31m[Ошибка]\e[0m Это не похоже на публичный SSH-ключ."
             echo "  Нужна одна строка целиком, например: ssh-ed25519 AAAAC3Nza... you@host"
             SSH_PUBLIC_KEY=""
         fi
-        can_ask || { echo "  [СБОЙ] SSH_PUBLIC_KEY в конфиге некорректен"; return 1; }
+        can_ask || { echo "  [СБОЙ] SSH_PUBLIC_KEY в файле ответов не задан или некорректен: нужна одна строка из файла .pub (другие ключи — в SSH_EXTRA_KEYS)"; return 1; }
         read -ep "Публичный SSH-ключ (ssh-ed25519 AAA...): " SSH_PUBLIC_KEY || return 1
+        SSH_PUBLIC_KEY=$(trim_ws "$SSH_PUBLIC_KEY")
     done
     return 0
 }
@@ -297,7 +339,7 @@ ask_extra_keys() {
         read -ep "Ещё один публичный ключ для этой учётки (Enter — не нужно): " k || k=""
         k=$(echo "$k" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
         [[ -z "$k" ]] && break
-        if ssh_key_valid "$k"; then
+        if ssh_key_line_valid "$k"; then
             SSH_EXTRA_KEYS+="${SSH_EXTRA_KEYS:+$'\n'}$k"
             echo "  Ключ добавлен."
         else
@@ -361,14 +403,14 @@ ask_agent_key() {
         read -ep "Публичный ключ агента (Enter — не создавать): " k || k=""
         k=$(echo "$k" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
         [[ -z "$k" ]] && break
-        if ssh_key_valid "$k"; then
+        if ssh_key_line_valid "$k"; then
             AGENT_SSH_KEYS="$k"
             # Агент часто ходит с нескольких машин (ПК, ноутбук) — у каждой свой ключ
             while true; do
                 read -ep "Ещё один ключ агента, например с другого компьютера (Enter — хватит): " k || k=""
                 k=$(echo "$k" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
                 [[ -z "$k" ]] && break
-                if ssh_key_valid "$k"; then
+                if ssh_key_line_valid "$k"; then
                     AGENT_SSH_KEYS+=$'\n'"$k"
                     echo "  Ключ добавлен."
                 else
@@ -397,11 +439,33 @@ validate_ssh_params() {
         ADMIN_USER="admin"
     fi
     SSH_PORT=$(echo "${SSH_PORT:-}" | tr -d '[:space:]')
-    if [[ ! "$SSH_PORT" =~ ^[0-9]+$ ]] || (( SSH_PORT < 1 || SSH_PORT > 65535 )); then
+    if ! ssh_port_number "$SSH_PORT"; then
         [[ -n "$SSH_PORT" ]] && echo "  [ВНИМАНИЕ] Некорректный SSH_PORT='$SSH_PORT' — выбираю случайный."
-        SSH_PORT=$(random_ssh_port)
+        SSH_PORT=$(random_ssh_port); SSH_PORT_RANDOM="$SSH_PORT"
+    elif ssh_port_reserved "$SSH_PORT" && ! ssh_port_current "$SSH_PORT"; then
+        echo "  [ВНИМАНИЕ] Порт $SSH_PORT нужен самой ноде (сайт, API, WARP, Psiphon) — для SSH выбираю случайный."
+        SSH_PORT=$(random_ssh_port); SSH_PORT_RANDOM="$SSH_PORT"
     fi
     return 0
+}
+
+# Число от 1 до 65535 без нулей впереди
+ssh_port_number() {
+    [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )) && return 0
+    return 1
+}
+
+# Порты, которые занимают службы ноды: SSH на них не встанет или помешает им
+ssh_port_reserved() {
+    [[ " 80 443 9100 $NODE_PORT $WARP_PORT $SELFSTEAL_PORT $PSIPHON_PORT " == *" $1 "* ]] && return 0
+    return 1
+}
+
+# На этом порту sshd уже работает или настроен: переносить его без спроса нельзя
+ssh_port_current() {
+    sshd_listens_on "$1" && return 0
+    grep -qE "^[[:space:]]*Port[[:space:]]+${1}[[:space:]]*$" "$SSHD_MAIN" "$SSH_HARDEN_FILE" 2>/dev/null && return 0
+    return 1
 }
 
 # Случайный порт SSH из 20000–59999, не совпадающий с портами ноды
@@ -409,7 +473,7 @@ random_ssh_port() {
     local p
     while true; do
         p=$(( 20000 + RANDOM % 40000 ))
-        [[ " $NODE_PORT $WARP_PORT $SELFSTEAL_PORT $PSIPHON_PORT " == *" $p "* ]] || break
+        ssh_port_reserved "$p" || break
     done
     echo "$p"
     return 0
@@ -445,12 +509,12 @@ ask_ssh_port() {
         read -ep "Порт SSH [$SSH_PORT]: " input
         input=$(echo "$input" | tr -d '[:space:]')
         [[ -z "$input" ]] && break                      # Enter — оставить как есть
-        if [[ ! "$input" =~ ^[0-9]+$ ]] || (( input < 1 || input > 65535 )); then
+        if ! ssh_port_number "$input"; then
             echo -e "\e[31m[Ошибка]\e[0m Порт — целое число от 1 до 65535."
             continue
         fi
-        if [[ " 80 443 $NODE_PORT $WARP_PORT $SELFSTEAL_PORT " == *" $input "* ]]; then
-            echo -e "\e[31m[Ошибка]\e[0m Порт $input уже занят: 80/443 — веб, $NODE_PORT — API ноды, $WARP_PORT — WARP, $SELFSTEAL_PORT — self-steal."
+        if ssh_port_reserved "$input"; then
+            echo -e "\e[31m[Ошибка]\e[0m Порт $input нужен ноде: 80/443 — веб, 9100 — метрики, $NODE_PORT — API ноды, $WARP_PORT — WARP, $SELFSTEAL_PORT — self-steal, $PSIPHON_PORT — Psiphon."
             continue
         fi
         if (( input < 1024 )) && [[ "$input" != "22" ]]; then
@@ -477,6 +541,7 @@ ask_admin_password() {
             echo "  Пароль останется прежним."
             return 0
         fi
+        ADMIN_PASS_RESET=1
     fi
     while true; do
         read -s -p "Пароль для учётки $ADMIN_USER (Enter — сгенерировать случайный): " p1; echo
@@ -519,11 +584,16 @@ ask_ssh_params() {
         fi
     fi
     validate_ssh_params
-    if [[ "$(cert_mode)" == panel && -z "${PANEL_SSH_PORT:-}" ]] && can_ask; then
-        local pp
-        read -ep "Порт SSH панели (для node-pull) [$SSH_PORT]: " pp || pp=""
-        pp=$(echo "$pp" | tr -d '[:space:]')
-        [[ "$pp" =~ ^[0-9]+$ ]] && (( pp >= 1 && pp <= 65535 )) && PANEL_SSH_PORT="$pp"
+    if [[ "$(cert_mode)" == panel && -z "${PANEL_SSH_PORT:-}" ]]; then
+        # Порт ноды — подсказка, только если его выбрал человек: случайный порт
+        # этой ноды к панели отношения не имеет
+        local pp="" pdef="$SSH_PORT"
+        [[ "$SSH_PORT" == "${SSH_PORT_RANDOM:-}" ]] && pdef=22
+        if can_ask; then
+            read -ep "Порт SSH панели (для node-pull) [$pdef]: " pp || pp=""
+            pp=$(echo "$pp" | tr -d '[:space:]')
+        fi
+        if ssh_port_number "$pp"; then PANEL_SSH_PORT="$pp"; else PANEL_SSH_PORT="$pdef"; fi
     fi
     SSH_PARAMS_ASKED=1
 }

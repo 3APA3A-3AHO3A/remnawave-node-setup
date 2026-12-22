@@ -72,6 +72,7 @@ NGINX_MARK="# remnawave-node-setup: конфиг ноды, перезаписы�
 # (sshd берёт первое встреченное значение). Переменной — для тестов.
 SSH_HARDEN_FILE="/etc/ssh/sshd_config.d/00-hardening.conf"
 SSHD_MAIN="/etc/ssh/sshd_config"
+SUDOERS_DIR="/etc/sudoers.d"
 UFW_BEFORE="/etc/ufw/before.rules"
 NODE_PORT="2222"        # порт, на который к ноде ходит панель
 WARP_PORT="6000"        # локальный прокси-порт Cloudflare WARP
@@ -210,8 +211,14 @@ if locale -a 2>/dev/null | grep -qix 'C\.UTF-*8'; then export LC_ALL=C.UTF-8; fi
 
 # Диагностика ничего не меняет — значит и лог прошлой установки не затирает
 if [[ -z "${RH_LIB_ONLY:-}" && "${1:-}" != "--check" ]]; then
-    : > "$SETUP_LOG" 2>/dev/null || SETUP_LOG="/tmp/node-setup.log"
-    # В лог попадает итоговый отчёт вместе с паролем учётки — 0644 тут не годится
+    # Журнал дописываем: причина прошлого сбоя нужна и после второго запуска.
+    # Больше 5 МБ — прежний уходит в .1
+    if [[ $(stat -c %s "$SETUP_LOG" 2>/dev/null || echo 0) -gt 5242880 ]]; then
+        mv -f "$SETUP_LOG" "$SETUP_LOG.1" 2>/dev/null || true
+    fi
+    { : >> "$SETUP_LOG"; } 2>/dev/null || SETUP_LOG="/tmp/node-setup.log"
+    { printf '\n########## ЗАПУСК %s ##########\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')" >> "$SETUP_LOG"; } 2>/dev/null || true
+    # В журнале настройки сервера — чужим читать незачем
     chmod 600 "$SETUP_LOG" 2>/dev/null || true
 fi
 
@@ -380,7 +387,8 @@ ui_spin_start() {
     fi
     (
         local i=0 el lbl="$RH_SPIN_LABEL"
-        while :; do
+        # Сигнал Ctrl+C фоновый процесс не получает: смотрим, жив ли установщик
+        while kill -0 $$ 2>/dev/null; do
             el=$(( SECONDS - RH_SPIN_T0 ))
             [[ -n "$RH_SPIN_FILE" ]] && lbl=$(cat "$RH_SPIN_FILE" 2>/dev/null || printf '%s' "$lbl")
             printf '\r\033[K  %s%s%s  %s %s%5s%s' \
@@ -389,7 +397,8 @@ ui_spin_start() {
             i=$(( i + 1 ))
             sleep 0.12
         done
-    ) &
+        [[ -n "$RH_SPIN_FILE" ]] && rm -f "$RH_SPIN_FILE"
+    ) 9>&- &   # замок установщика (дескриптор 9) анимации не нужен
     RH_SPIN_PID=$!
     return 0
 }
@@ -459,6 +468,25 @@ rkn_set_count() {
     n=$(ipset list -t "$1" 2>/dev/null | awk -F': *' '/^Number of entries/{print $2}')
     echo "${n:-0}"
     return 0
+}
+
+# Включён ли ufw. Ровно «Status: active»: поиск подстроки «active» находит и
+# «Status: inactive». LC_ALL=C — вывод ufw переводится на язык системы.
+ufw_active() {
+    local s
+    s=$(LC_ALL=C ufw status 2>/dev/null || true)
+    grep -q '^Status: active' <<< "$s" && return 0
+    return 1
+}
+
+# Умеет ли nginx обрывать TLS для чужих имён (ssl_reject_handshake — с 1.19.4;
+# в Ubuntu 22.04 — 1.18). Версию не узнать — считаем, что умеет.
+nginx_can_reject_handshake() {
+    local v
+    v=$(nginx -v 2>&1 | grep -oE 'nginx/[0-9]+(\.[0-9]+)+' | head -1 | cut -d/ -f2 || true)
+    [[ -n "$v" ]] || return 0
+    [[ "$(printf '%s\n' 1.19.4 "$v" | sort -V | head -1)" == 1.19.4 ]] && return 0
+    return 1
 }
 
 # Строки правил против торрентов в before.rules ufw (сколько их там)
@@ -782,7 +810,7 @@ ask_secret() {
 # Как ноду зовут в Telegram и в строке ключа на панели: «Node 1».
 # Нужно всегда: по этому имени строка node-pull на панели отличается от других.
 validate_node_label() {
-    SERVER_LABEL=$(printf '%s' "${SERVER_LABEL:-}" | tr -d '"\\`$\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    SERVER_LABEL=$(printf '%s' "${SERVER_LABEL:-}" | tr -d "\"'"'\\`$\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
     [[ -n "$SERVER_LABEL" ]] && (( ${#SERVER_LABEL} <= 48 )) && return 0
     return 1
 }
@@ -973,10 +1001,26 @@ validate_mtu() {
 # Проверяет, что строка — действительно публичный SSH-ключ.
 # Без этой проверки опечатка или обрезанный при копировании ключ приводит к тому,
 # что скрипт отключает вход по паролю и запирает сервер: ключ-то "непустой".
+SSH_KEY_RE='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+[A-Za-z0-9+/]+={0,3}([[:space:]].*)?$'
+SSH_KEY_OPT_RE='(restrict|(no-)?(agent-forwarding|port-forwarding|pty|user-rc|X11-forwarding|touch-required)|verify-required|(from|environment|expiry-time|permitopen|permitlisten|principals|tunnel)="[^"]*")'
+
+# Убрать пробелы, табуляции и переводы строк (в том числе из Windows) по краям
+trim_ws() {
+    local v="$1"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s' "$v"
+    return 0
+}
+
 ssh_key_valid() {
     local key="$1"
     [[ -z "$key" ]] && return 1
-    command -v ssh-keygen >/dev/null 2>&1 || return 0   # нечем проверить — не мешаем
+    # Ровно одна строка публичного ключа. Одного ssh-keygen -l мало: он принимает
+    # и приватный ключ, и строку с лишним словом впереди, а sshd её не примет.
+    [[ "$key" == *$'\n'* ]] && return 1
+    [[ "$key" =~ $SSH_KEY_RE ]] || return 1
+    command -v ssh-keygen >/dev/null 2>&1 || return 0   # вид строки уже проверен
     local tmp; tmp=$(mktemp)
     printf '%s\n' "$key" > "$tmp"
     if ssh-keygen -l -f "$tmp" >/dev/null 2>&1; then
@@ -985,19 +1029,45 @@ ssh_key_valid() {
     rm -f "$tmp"; return 1
 }
 
+# Строка authorized_keys: ключ, перед которым могут стоять параметры sshd
+# (from="…", restrict, no-pty …)
+ssh_key_line_valid() {
+    local line="$1"
+    if [[ "$line" =~ ^$SSH_KEY_OPT_RE(,$SSH_KEY_OPT_RE)*[[:space:]]+(.+)$ ]]; then
+        line="${BASH_REMATCH[${#BASH_REMATCH[@]}-1]}"
+    fi
+    ssh_key_valid "$line"
+}
+
+# Есть ли в authorized_keys ($1) ключ, с которым человек действительно войдёт:
+# пустые и битые строки, комментарии и ключи «только одна команда» не в счёт
+ssh_login_key_present() {
+    local line
+    [[ -s "$1" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line=$(trim_ws "$line")
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        [[ "$line" == *command=\"* || "$line" == cert-authority* ]] && continue
+        ssh_key_line_valid "$line" && return 0
+    done < "$1"
+    return 1
+}
+
 ask_ssh_key() {
+    SSH_PUBLIC_KEY=$(trim_ws "${SSH_PUBLIC_KEY:-}")
     if [[ -z "${SSH_PUBLIC_KEY:-}" ]] && can_ask; then
         ui_info "после установки вход будет только по этому ключу"
         ui_info "нет ключа? на своём компьютере: ssh-keygen -t ed25519, затем скопируйте строку из файла id_ed25519.pub"
     fi
-    while ! ssh_key_valid "$SSH_PUBLIC_KEY"; do
+    while ! ssh_key_line_valid "$SSH_PUBLIC_KEY"; do
         if [[ -n "$SSH_PUBLIC_KEY" ]]; then
             echo -e "\e[31m[Ошибка]\e[0m Это не похоже на публичный SSH-ключ."
             echo "  Нужна одна строка целиком, например: ssh-ed25519 AAAAC3Nza... you@host"
             SSH_PUBLIC_KEY=""
         fi
-        can_ask || { echo "  [СБОЙ] SSH_PUBLIC_KEY в конфиге некорректен"; return 1; }
+        can_ask || { echo "  [СБОЙ] SSH_PUBLIC_KEY в файле ответов не задан или некорректен: нужна одна строка из файла .pub (другие ключи — в SSH_EXTRA_KEYS)"; return 1; }
         read -ep "Публичный SSH-ключ (ssh-ed25519 AAA...): " SSH_PUBLIC_KEY || return 1
+        SSH_PUBLIC_KEY=$(trim_ws "$SSH_PUBLIC_KEY")
     done
     return 0
 }
@@ -1012,7 +1082,7 @@ ask_extra_keys() {
         read -ep "Ещё один публичный ключ для этой учётки (Enter — не нужно): " k || k=""
         k=$(echo "$k" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
         [[ -z "$k" ]] && break
-        if ssh_key_valid "$k"; then
+        if ssh_key_line_valid "$k"; then
             SSH_EXTRA_KEYS+="${SSH_EXTRA_KEYS:+$'\n'}$k"
             echo "  Ключ добавлен."
         else
@@ -1076,14 +1146,14 @@ ask_agent_key() {
         read -ep "Публичный ключ агента (Enter — не создавать): " k || k=""
         k=$(echo "$k" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
         [[ -z "$k" ]] && break
-        if ssh_key_valid "$k"; then
+        if ssh_key_line_valid "$k"; then
             AGENT_SSH_KEYS="$k"
             # Агент часто ходит с нескольких машин (ПК, ноутбук) — у каждой свой ключ
             while true; do
                 read -ep "Ещё один ключ агента, например с другого компьютера (Enter — хватит): " k || k=""
                 k=$(echo "$k" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
                 [[ -z "$k" ]] && break
-                if ssh_key_valid "$k"; then
+                if ssh_key_line_valid "$k"; then
                     AGENT_SSH_KEYS+=$'\n'"$k"
                     echo "  Ключ добавлен."
                 else
@@ -1112,11 +1182,33 @@ validate_ssh_params() {
         ADMIN_USER="admin"
     fi
     SSH_PORT=$(echo "${SSH_PORT:-}" | tr -d '[:space:]')
-    if [[ ! "$SSH_PORT" =~ ^[0-9]+$ ]] || (( SSH_PORT < 1 || SSH_PORT > 65535 )); then
+    if ! ssh_port_number "$SSH_PORT"; then
         [[ -n "$SSH_PORT" ]] && echo "  [ВНИМАНИЕ] Некорректный SSH_PORT='$SSH_PORT' — выбираю случайный."
-        SSH_PORT=$(random_ssh_port)
+        SSH_PORT=$(random_ssh_port); SSH_PORT_RANDOM="$SSH_PORT"
+    elif ssh_port_reserved "$SSH_PORT" && ! ssh_port_current "$SSH_PORT"; then
+        echo "  [ВНИМАНИЕ] Порт $SSH_PORT нужен самой ноде (сайт, API, WARP, Psiphon) — для SSH выбираю случайный."
+        SSH_PORT=$(random_ssh_port); SSH_PORT_RANDOM="$SSH_PORT"
     fi
     return 0
+}
+
+# Число от 1 до 65535 без нулей впереди
+ssh_port_number() {
+    [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )) && return 0
+    return 1
+}
+
+# Порты, которые занимают службы ноды: SSH на них не встанет или помешает им
+ssh_port_reserved() {
+    [[ " 80 443 9100 $NODE_PORT $WARP_PORT $SELFSTEAL_PORT $PSIPHON_PORT " == *" $1 "* ]] && return 0
+    return 1
+}
+
+# На этом порту sshd уже работает или настроен: переносить его без спроса нельзя
+ssh_port_current() {
+    sshd_listens_on "$1" && return 0
+    grep -qE "^[[:space:]]*Port[[:space:]]+${1}[[:space:]]*$" "$SSHD_MAIN" "$SSH_HARDEN_FILE" 2>/dev/null && return 0
+    return 1
 }
 
 # Случайный порт SSH из 20000–59999, не совпадающий с портами ноды
@@ -1124,7 +1216,7 @@ random_ssh_port() {
     local p
     while true; do
         p=$(( 20000 + RANDOM % 40000 ))
-        [[ " $NODE_PORT $WARP_PORT $SELFSTEAL_PORT $PSIPHON_PORT " == *" $p "* ]] || break
+        ssh_port_reserved "$p" || break
     done
     echo "$p"
     return 0
@@ -1160,12 +1252,12 @@ ask_ssh_port() {
         read -ep "Порт SSH [$SSH_PORT]: " input
         input=$(echo "$input" | tr -d '[:space:]')
         [[ -z "$input" ]] && break                      # Enter — оставить как есть
-        if [[ ! "$input" =~ ^[0-9]+$ ]] || (( input < 1 || input > 65535 )); then
+        if ! ssh_port_number "$input"; then
             echo -e "\e[31m[Ошибка]\e[0m Порт — целое число от 1 до 65535."
             continue
         fi
-        if [[ " 80 443 $NODE_PORT $WARP_PORT $SELFSTEAL_PORT " == *" $input "* ]]; then
-            echo -e "\e[31m[Ошибка]\e[0m Порт $input уже занят: 80/443 — веб, $NODE_PORT — API ноды, $WARP_PORT — WARP, $SELFSTEAL_PORT — self-steal."
+        if ssh_port_reserved "$input"; then
+            echo -e "\e[31m[Ошибка]\e[0m Порт $input нужен ноде: 80/443 — веб, 9100 — метрики, $NODE_PORT — API ноды, $WARP_PORT — WARP, $SELFSTEAL_PORT — self-steal, $PSIPHON_PORT — Psiphon."
             continue
         fi
         if (( input < 1024 )) && [[ "$input" != "22" ]]; then
@@ -1192,6 +1284,7 @@ ask_admin_password() {
             echo "  Пароль останется прежним."
             return 0
         fi
+        ADMIN_PASS_RESET=1
     fi
     while true; do
         read -s -p "Пароль для учётки $ADMIN_USER (Enter — сгенерировать случайный): " p1; echo
@@ -1234,11 +1327,16 @@ ask_ssh_params() {
         fi
     fi
     validate_ssh_params
-    if [[ "$(cert_mode)" == panel && -z "${PANEL_SSH_PORT:-}" ]] && can_ask; then
-        local pp
-        read -ep "Порт SSH панели (для node-pull) [$SSH_PORT]: " pp || pp=""
-        pp=$(echo "$pp" | tr -d '[:space:]')
-        [[ "$pp" =~ ^[0-9]+$ ]] && (( pp >= 1 && pp <= 65535 )) && PANEL_SSH_PORT="$pp"
+    if [[ "$(cert_mode)" == panel && -z "${PANEL_SSH_PORT:-}" ]]; then
+        # Порт ноды — подсказка, только если его выбрал человек: случайный порт
+        # этой ноды к панели отношения не имеет
+        local pp="" pdef="$SSH_PORT"
+        [[ "$SSH_PORT" == "${SSH_PORT_RANDOM:-}" ]] && pdef=22
+        if can_ask; then
+            read -ep "Порт SSH панели (для node-pull) [$pdef]: " pp || pp=""
+            pp=$(echo "$pp" | tr -d '[:space:]')
+        fi
+        if ssh_port_number "$pp"; then PANEL_SSH_PORT="$pp"; else PANEL_SSH_PORT="$pdef"; fi
     fi
     SSH_PARAMS_ASKED=1
 }
@@ -1368,6 +1466,9 @@ detect_existing_setup() {
     # набор иначе молча вернул бы ноду на ядро из образа
     if [[ -z "${XRAY_FORK:-}" && -x "$XRAY_FORK_BIN" ]]; then XRAY_FORK="y"; fi
 
+    # Базы уже скачаны
+    if [[ -z "${GEODATA:-}" && -d "$GEODATA_DIR" ]] && geodata_present; then GEODATA="y"; fi
+
     # Метрики для мониторинга уже стоят
     if [[ -z "${INSTALL_MONITOR:-}" && -f "$EGRESSMON_CRON" ]]; then INSTALL_MONITOR="y"; fi
 
@@ -1384,6 +1485,12 @@ detect_existing_setup() {
         [[ "$v" =~ ^[0-9]+$ ]] && SSH_PORT="$v"
         SSH_PORT_DETECTED=1
     fi
+    # Учётка из сохранённых ответов верна, пока она есть и у неё наш файл sudo:
+    # иначе после смены имени вернулась бы старая, чей файл ближе по алфавиту
+    if [[ "${ADMIN_USER:-}" =~ ^[a-z_][a-z0-9_-]*$ && -f "$SUDOERS_DIR/90-$ADMIN_USER" ]] \
+       && id "$ADMIN_USER" &>/dev/null; then
+        ADMIN_USER_DETECTED=1
+    fi
     if [[ -z "${ADMIN_USER_DETECTED:-}" ]]; then
         # Скрипт пишет /etc/sudoers.d/90-<имя>; на нодах, настроенных руками,
         # файл назван просто по имени пользователя. Сначала ищем свой формат,
@@ -1392,7 +1499,7 @@ detect_existing_setup() {
         # (sudo их не читает) не в счёт.
         local f name
         v=""
-        for f in /etc/sudoers.d/90-* /etc/sudoers.d/*; do
+        for f in "$SUDOERS_DIR"/90-* "$SUDOERS_DIR"/*; do
             [[ -f "$f" ]] || continue
             name=$(basename "$f")
             case "$name" in README|91-*|*.*|*~) continue ;; esac
@@ -1585,9 +1692,12 @@ comp_packages() {
     { apt-get "${APT_WAIT[@]}" clean && apt-get "${APT_WAIT[@]}" update; } >>"$SETUP_LOG" 2>&1 || rc=$?
     if [[ $rc -eq 0 ]]; then
         ui_step_status "Пакеты: обновляю систему"
-        { apt-get "${APT_WAIT[@]}" -y upgrade
-          apt-get "${APT_WAIT[@]}" -y dist-upgrade
-          apt-get "${APT_WAIT[@]}" -y autoremove --purge; } >>"$SETUP_LOG" 2>&1 || rc=$?
+        # Сбой обновления установку не останавливает, но и не замалчивается:
+        # хватит ли пакетов, решает следующий шаг
+        { apt-get "${APT_WAIT[@]}" -y upgrade \
+          && apt-get "${APT_WAIT[@]}" -y dist-upgrade \
+          && apt-get "${APT_WAIT[@]}" -y autoremove --purge; } >>"$SETUP_LOG" 2>&1 \
+          || echo "  [ВНИМАНИЕ] система обновилась не полностью (см. $SETUP_LOG)"
     fi
     if [[ $rc -eq 0 ]]; then
         ui_step_status "Пакеты: ставлю нужное скрипту"
@@ -2312,7 +2422,8 @@ comp_user() {
         echo "  [СБОЙ] SSH_PUBLIC_KEY не задан в конфиге"; return 1
     fi
     ask_ssh_params
-    ask_ssh_key
+    # Без рабочего ключа дальше нельзя: вход по паролю скоро закроется
+    ask_ssh_key || return 1
     echo ">>> Пользователь $ADMIN_USER..."
     if ! id "$ADMIN_USER" &>/dev/null; then
         adduser --disabled-password --gecos "" "$ADMIN_USER"
@@ -2323,10 +2434,14 @@ comp_user() {
         # Сам пароль сюда не печатаем: вывод шага целиком уходит в журнал
         # установки. Он показывается один раз — в итоге на экране.
         [[ "$ADMIN_PASS_SOURCE" == "generated" ]] && \
-            echo "  Пароль $ADMIN_USER сгенерирован — покажу один раз в итоге на экране."
+            echo "  Пароль $ADMIN_USER сгенерирован — покажу один раз на экране."
     else
         # Согласие на смену пароля уже получено в ask_admin_password
-        if [[ "$ADMIN_PASS_SOURCE" == "manual" && -n "$ADMIN_PASS" ]]; then
+        if [[ -n "${ADMIN_PASS_RESET:-}" && "$ADMIN_PASS_SOURCE" == "generated" ]]; then
+            ADMIN_PASS=$(openssl rand -base64 18)
+            echo "$ADMIN_USER:$ADMIN_PASS" | chpasswd
+            echo "  Новый пароль $ADMIN_USER сгенерирован — покажу один раз на экране."
+        elif [[ "$ADMIN_PASS_SOURCE" == "manual" && -n "$ADMIN_PASS" ]]; then
             echo "$ADMIN_USER:$ADMIN_PASS" | chpasswd
             echo "  Пароль пользователя $ADMIN_USER изменён."
         else
@@ -2334,6 +2449,7 @@ comp_user() {
             echo "  Пользователь $ADMIN_USER уже существует — пароль не трогаю."
         fi
     fi
+    ADMIN_PASS_RESET=""
     usermod -aG sudo "$ADMIN_USER"
 
     echo "$ADMIN_USER ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/90-$ADMIN_USER"
@@ -2355,8 +2471,9 @@ comp_user() {
     # установку: вход уже обеспечен основным ключом.
     [[ -n "${SSH_EXTRA_KEYS:-}" ]] && { add_keys_to_user "$ADMIN_USER" "$SSH_EXTRA_KEYS" || true; }
 
-    [[ -s "$H/.ssh/authorized_keys" ]] || { echo "  [СБОЙ] authorized_keys пуст"; return 1; }
+    ssh_login_key_present "$H/.ssh/authorized_keys" || { echo "  [СБОЙ] в authorized_keys нет рабочего ключа"; return 1; }
     echo "Пользователь готов."
+    return 0
 }
 
 # Порты, на которых СЕЙЧАС слушает именно sshd (а не кто попало).
@@ -2387,15 +2504,15 @@ ssh_daemon_active() {
 ssh_neutralize_conflicts() {
     local inc_line conflicts n
     inc_line=$(grep -nE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' \
-               /etc/ssh/sshd_config 2>/dev/null | head -1 | cut -d: -f1)
+               "$SSHD_MAIN" 2>/dev/null | head -1 | cut -d: -f1)
     [[ -z "$inc_line" ]] && return 0
     conflicts=$(awk -v n="$inc_line" \
-        'NR<n && /^[[:space:]]*(PermitRootLogin|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication)[[:space:]]/ {print NR}' \
+        'NR<n && /^[[:space:]]*(PermitRootLogin|PubkeyAuthentication|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication)[[:space:]]/ {print NR}' \
         "$SSHD_MAIN" 2>/dev/null)
     if [[ -n "$conflicts" ]]; then
-        cp -a /etc/ssh/sshd_config "/etc/ssh/sshd_config.bak.$(date +%Y%m%d%H%M%S)"
+        cp -a "$SSHD_MAIN" "$SSHD_MAIN.bak.$(date +%Y%m%d%H%M%S)"
         for n in $conflicts; do
-            sed -i "${n}s|^|# отключено харденингом remnawave-node-setup: |" /etc/ssh/sshd_config
+            sed -i "${n}s|^|# отключено харденингом remnawave-node-setup: |" "$SSHD_MAIN"
         done
         echo "  Выше Include нашлись строки, перебивавшие харденинг — закомментированы (строки: $(echo $conflicts | tr '\n' ' '))"
     fi
@@ -2404,13 +2521,13 @@ ssh_neutralize_conflicts() {
     # побеждает» действует между ними. Наш файл называется 01-hardening.conf,
     # значит всё, что сортируется раньше (00-*.conf и подобное), перебивает его.
     local f base
-    for f in /etc/ssh/sshd_config.d/*.conf; do
+    for f in "$(dirname "$SSH_HARDEN_FILE")"/*.conf; do
         [[ -e "$f" ]] || continue
         base=$(basename "$f")
         [[ "$base" < "$(basename "$SSH_HARDEN_FILE")" ]] || continue
-        grep -qE '^[[:space:]]*(PermitRootLogin|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication)[[:space:]]' "$f" || continue
+        grep -qE '^[[:space:]]*(PermitRootLogin|PubkeyAuthentication|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication)[[:space:]]' "$f" || continue
         cp -a "$f" "$f.bak.$(date +%Y%m%d%H%M%S)"
-        sed -i -E 's|^([[:space:]]*(PermitRootLogin\|PasswordAuthentication\|KbdInteractiveAuthentication\|ChallengeResponseAuthentication)[[:space:]])|# отключено харденингом remnawave-node-setup: \1|' "$f"
+        sed -i -E 's|^([[:space:]]*(PermitRootLogin\|PubkeyAuthentication\|PasswordAuthentication\|KbdInteractiveAuthentication\|ChallengeResponseAuthentication)[[:space:]])|# отключено харденингом remnawave-node-setup: \1|' "$f"
         echo "  $base читается раньше нашего файла и перебивал харденинг — строки закомментированы"
     done
     return 0
@@ -2455,14 +2572,195 @@ ssh_main_port_fix() {
     return 0
 }
 
-comp_ssh() {
-    ask_ssh_params
-    echo ">>> Харденинг SSH: порт $SSH_PORT, root закрыт..."
-    local H; H=$(getent passwd "$ADMIN_USER" 2>/dev/null | cut -d: -f6)
-    if [[ -z "$H" || ! -s "$H/.ssh/authorized_keys" ]]; then
-        echo "  [СБОЙ] У $ADMIN_USER нет SSH-ключа — харденинг отменён, иначе потеряете доступ."
+# Кто, кроме sshd, уже слушает порт $1 (пусто — свободен или занят самим sshd)
+ssh_port_foreign() {
+    ss -H -ltnp 2>/dev/null | awk -v p="$1" '
+        { n = split($4, a, ":") }
+        a[n] == p && $0 !~ /"(sshd|systemd)"/ { print ($6 == "" ? "неизвестный процесс" : $6); exit }'
+    return 0
+}
+
+# Снимок настроек sshd перед правкой. Откат по нему возвращает всё как было:
+# и прежний файл харденинга, и строки, которые правка закомментировала.
+ssh_snapshot() {
+    SSH_SNAP=$(mktemp -d) || return 1
+    cp -a "$SSHD_MAIN" "$SSH_SNAP/main" || return 1
+    mkdir -p "$SSH_SNAP/d" "$(dirname "$SSH_HARDEN_FILE")" || return 1
+    cp -a "$(dirname "$SSH_HARDEN_FILE")/." "$SSH_SNAP/d/" || return 1
+    systemctl is-enabled --quiet ssh.socket 2>/dev/null && touch "$SSH_SNAP/socket"
+    systemctl is-enabled --quiet ssh.service 2>/dev/null && touch "$SSH_SNAP/service"
+    return 0
+}
+
+ssh_snapshot_drop() {
+    [[ -n "${SSH_SNAP:-}" ]] && rm -rf "$SSH_SNAP"
+    SSH_SNAP=""
+    return 0
+}
+
+# Вернуть прежние файлы; с «restart» — ещё и поднять sshd на прежнем порту
+ssh_rollback() {
+    local d; d=$(dirname "$SSH_HARDEN_FILE")
+    SSH_HARDENED=""; SSH_PENDING_REBOOT=""
+    cp -a "$SSH_SNAP/main" "$SSHD_MAIN"
+    find "$d" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+    cp -a "$SSH_SNAP/d/." "$d/"
+    if [[ "${1:-}" == restart ]]; then
+        systemctl daemon-reload >>"$SETUP_LOG" 2>&1 || true
+        if [[ -e "$SSH_SNAP/socket" ]]; then
+            [[ -e "$SSH_SNAP/service" ]] || systemctl disable ssh >>"$SETUP_LOG" 2>&1 || true
+            systemctl stop ssh >>"$SETUP_LOG" 2>&1 || true
+            systemctl enable --now ssh.socket >>"$SETUP_LOG" 2>&1 || true
+        else
+            systemctl restart ssh >>"$SETUP_LOG" 2>&1 || systemctl restart sshd >>"$SETUP_LOG" 2>&1 || true
+        fi
+    fi
+    # Правило, которое добавили ради нового порта, тоже убираем
+    if [[ -n "${SSH_UFW_ADDED:-}" ]]; then
+        ufw delete allow "$SSH_PORT/tcp" >>"$SETUP_LOG" 2>&1 || true
+        SSH_UFW_ADDED=""
+    fi
+    ssh_snapshot_drop
+    echo "         Прежние настройки SSH возвращены."
+    return 0
+}
+
+ufw_port_open() {
+    awk -v p="$1/tcp" -v b="$1" '($1 == p || $1 == b) && ($2 == "ALLOW" || $2 == "LIMIT") { f = 1 } END { exit !f }' \
+        <<< "$(LC_ALL=C ufw status 2>/dev/null || true)"
+}
+
+# Новый порт открываем в фаерволе ДО перезапуска sshd: наоборот — и сервер
+# слушал бы порт, до которого снаружи не дойти
+ssh_ufw_open() {
+    SSH_UFW_ADDED=""
+    ufw_active || return 0
+    ufw_port_open "$SSH_PORT" && return 0
+    if ! ufw allow "$SSH_PORT/tcp" comment 'SSH' >>"$SETUP_LOG" 2>&1 || ! ufw_port_open "$SSH_PORT"; then
+        echo "  [СБОЙ] порт $SSH_PORT не открылся в ufw — SSH не трогаю (см. $SETUP_LOG)"
         return 1
     fi
+    SSH_UFW_ADDED=1
+    echo "  Порт $SSH_PORT открыт в ufw."
+    return 0
+}
+
+# Порт в джейле sshd: иначе fail2ban банил бы на старом порту
+ssh_fail2ban_port() {
+    [[ -f "$FAIL2BAN_JAIL" ]] || return 0
+    if ! grep -q 'Общий образец для нод' "$FAIL2BAN_JAIL"; then
+        [[ -n "${RH_FULL_INSTALL:-}" ]] || echo "  [ВНИМАНИЕ] $FAIL2BAN_JAIL не наш — проверьте в нём порт sshd (нужен $SSH_PORT)"
+        return 0
+    fi
+    grep -qE "^port[[:space:]]*=[[:space:]]*${SSH_PORT}[[:space:]]*$" "$FAIL2BAN_JAIL" && return 0
+    sed -i -E "/^\[sshd\]/,/^\[/ s/^(port[[:space:]]*=[[:space:]]*).*/\1$SSH_PORT/" "$FAIL2BAN_JAIL"
+    if systemctl restart fail2ban >>"$SETUP_LOG" 2>&1; then
+        echo "  fail2ban следит за портом $SSH_PORT."
+    else
+        echo "  [ВНИМАНИЕ] fail2ban не перезапустился — меню, пункт 2 -> 12"
+    fi
+    return 0
+}
+
+# Почему учётка $1 не войдёт по ключу при нынешних файлах sshd. Пусто — войдёт.
+# Харденинг закрывает пароли и root, поэтому запрет, оставшийся в чужих
+# настройках (AllowUsers, другой файл ключей), означал бы потерю сервера.
+ssh_login_blocker() {
+    local user="$1" eff home shell v g ok addr laddr groups spec
+    IFS=: read -r _ _ _ _ _ home shell <<< "$(getent passwd "$user" 2>/dev/null)"
+    case "$shell" in */nologin|*/false) echo "у учётки оболочка $shell"; return 0 ;; esac
+    # Откуда и куда человек подключён сейчас: правила бывают с адресами. sudo
+    # убирает SSH_CONNECTION — тогда смотрим открытые соединения sshd
+    read -r addr laddr <<< "$(ssh_client_addr)"
+    # -C: с учётом блоков Match для этой учётки
+    spec="user=$user,host=${addr:-192.0.2.1},addr=${addr:-192.0.2.1},lport=$SSH_PORT"
+    [[ -n "$laddr" ]] && spec+=",laddr=$laddr"
+    eff=$(sshd -T -C "$spec" 2>/dev/null || sshd -T 2>/dev/null || true)
+    vals() { awk -v k="$1" '$1 == k { $1 = ""; print }' <<< "$eff"; }
+
+    [[ "$(vals pubkeyauthentication | tr -d ' ')" == no ]] && { echo "PubkeyAuthentication no"; return 0; }
+    v=$(vals authenticationmethods)
+    if [[ -n "${v// /}" && "$v" != *" any"* ]] && ! tr ' ' '\n' <<< "$v" | grep -qx publickey; then
+        echo "AuthenticationMethods$v"; return 0
+    fi
+    v=$(vals authorizedkeysfile)
+    if [[ -n "${v// /}" ]]; then
+        ok=""
+        for g in $v; do
+            g="${g//%h/$home}"; g="${g//%u/$user}"
+            [[ "$g" == .ssh/authorized_keys || "$g" == "$home/.ssh/authorized_keys" ]] && ok=1
+        done
+        [[ -n "$ok" ]] || { echo "AuthorizedKeysFile$v — ключ лежит в $home/.ssh/authorized_keys"; return 0; }
+    fi
+
+    groups=$(id -nG "$user" 2>/dev/null || true)
+    ssh_list_has deny "$addr" "$(vals denyusers)" "$user" && { echo "DenyUsers$(vals denyusers | tr -d '\n')"; return 0; }
+    ssh_list_has deny "$addr" "$(vals denygroups)" $groups && { echo "DenyGroups$(vals denygroups | tr -d '\n')"; return 0; }
+    v=$(vals allowusers)
+    [[ -n "$v" ]] && ! ssh_list_has allow "$addr" "$v" "$user" && { echo "AllowUsers$(tr -d '\n' <<< "$v") — добавьте $user"; return 0; }
+    v=$(vals allowgroups)
+    [[ -n "$v" ]] && ! ssh_list_has allow "$addr" "$v" $groups && { echo "AllowGroups$(tr -d '\n' <<< "$v") — добавьте группу учётки $user"; return 0; }
+    return 0
+}
+
+# «адрес клиента<пробел>адрес сервера» текущего входа по SSH; пусто — не узнать
+ssh_client_addr() {
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then
+        awk '{print $1, $3}' <<< "$SSH_CONNECTION"
+        return 0
+    fi
+    ss -Htnp state established 2>/dev/null | awk '/"sshd/ {
+        c = $4; s = $3
+        sub(/:[0-9]+$/, "", c); sub(/:[0-9]+$/, "", s); gsub(/[][]|::ffff:/, "", c); gsub(/[][]|::ffff:/, "", s)
+        print c, s; exit }' || true
+    return 0
+}
+
+# Есть ли в списке sshd хоть одно из имён: $1 — allow|deny, $2 — адрес клиента
+# (может быть пуст), $3 — шаблоны, $4… — имена. Шаблон «имя@адрес» с адресом,
+# который не сравнить (подсеть или клиент неизвестен), в разрешающем списке
+# засчитываем, в запрещающем — нет: напрасный отказ не лучше.
+ssh_list_has() {
+    local mode="$1" addr="$2" pats="$3" pat name host; shift 3
+    local -a list
+    read -r -d '' -a list <<< "$pats" || true
+    for pat in "${list[@]}"; do
+        for name in "$@"; do
+            # shellcheck disable=SC2053
+            [[ "$name" == ${pat%%@*} ]] || continue
+            [[ "$pat" == *@* ]] || return 0
+            host="${pat#*@}"
+            if [[ -z "$addr" || "$host" == */* ]]; then
+                [[ "$mode" == allow ]] && return 0
+                continue
+            fi
+            # shellcheck disable=SC2053
+            [[ "$addr" == $host ]] && return 0
+        done
+    done
+    return 1
+}
+
+comp_ssh() {
+    ask_ssh_params
+    SSH_HARDENED=""
+    echo ">>> Харденинг SSH: порт $SSH_PORT, root закрыт..."
+    local H; H=$(getent passwd "$ADMIN_USER" 2>/dev/null | cut -d: -f6)
+    if [[ -z "$H" ]] || ! ssh_login_key_present "$H/.ssh/authorized_keys"; then
+        echo "  [СБОЙ] У $ADMIN_USER нет рабочего SSH-ключа — харденинг отменён, иначе потеряете доступ."
+        return 1
+    fi
+    local busy old_ports
+    busy=$(ssh_port_foreign "$SSH_PORT")
+    if [[ -n "$busy" ]]; then
+        echo "  [СБОЙ] порт $SSH_PORT уже занят: $busy. SSH не тронут — выберите другой порт."
+        return 1
+    fi
+    sshd_rundir
+    old_ports=$(sshd -T 2>/dev/null | awk '/^port /{print $2}' || true)
+    ssh_snapshot || { echo "  [СБОЙ] не сохранить копию настроек sshd — SSH не трогаю"; ssh_snapshot_drop; return 1; }
+    ssh_ufw_open || { ssh_snapshot_drop; return 1; }
+
     # Без этой строки основной sshd_config вообще не читает каталог sshd_config.d:
     # наш файл лёг бы «в стол», sshd -t прошёл бы, а порт и root остались бы прежними.
     if ! grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "$SSHD_MAIN"; then
@@ -2471,27 +2769,56 @@ comp_ssh() {
         sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' "$SSHD_MAIN"
     fi
 
-    mkdir -p /etc/ssh/sshd_config.d
+    local d; d=$(dirname "$SSH_HARDEN_FILE")
     ssh_main_port_fix
     ssh_harden_render > "$SSH_HARDEN_FILE"
     chmod 644 "$SSH_HARDEN_FILE"
     # Облачные образы включают вход по паролю своими дроп-инами. Наш файл сортируется
     # первым и всё равно выигрывает, но глушим и их — на случай нестандартных имён.
     sed -i 's/^PasswordAuthentication/#PasswordAuthentication/' \
-        /etc/ssh/sshd_config.d/*cloudimg*.conf /etc/ssh/sshd_config.d/*cloud-init*.conf 2>/dev/null || true
+        "$d"/*cloudimg*.conf "$d"/*cloud-init*.conf 2>/dev/null || true
 
     ssh_neutralize_conflicts
 
-    sshd_rundir
-    sshd -t || {
-        echo "  [СБОЙ] sshd -t не прошёл — убираю свой файл, SSH не трогаю"
-        rm -f "$SSH_HARDEN_FILE"
+    if ! sshd -t; then
+        echo "  [СБОЙ] sshd -t не прошёл, sshd не перезапускал"
+        ssh_rollback
         return 1
-    }
+    fi
 
-    # Какой порт sshd возьмёт из конфига при следующем старте (читает файлы, не демон)
-    local want_port
-    want_port=$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}' || true)
+    # Что sshd возьмёт из файлов при следующем старте. Проверяем до перезапуска:
+    # если харденинг перебит чужим файлом, работающий sshd не трогаем вовсе.
+    local eff eff_root eff_pass
+    eff=$(sshd -T 2>/dev/null || true)
+    if ! grep -qx "port $SSH_PORT" <<< "$eff"; then
+        echo "  [СБОЙ] sshd не видит порт $SSH_PORT в своём конфиге — файл харденинга не читается."
+        ssh_rollback
+        return 1
+    fi
+    if ! grep -qE "^listenaddress .*:$SSH_PORT( |$)" <<< "$eff"; then
+        echo "  [СБОЙ] порт задан в ListenAddress и перебивает Port: $(awk '/^listenaddress /{print $2}' <<< "$eff" | tr '\n' ' ')"
+        echo "         Уберите порт из ListenAddress в $SSHD_MAIN или в $d и повторите."
+        ssh_rollback
+        return 1
+    fi
+    eff_root=$(awk '/^permitrootlogin /{print $2}' <<< "$eff")
+    eff_pass=$(awk '/^passwordauthentication /{print $2}' <<< "$eff")
+    if [[ "$eff_root" != "no" || "$eff_pass" != "no" ]]; then
+        echo "  [СБОЙ] харденинг перебит другими настройками: root=$eff_root, пароли=$eff_pass"
+        echo "         кто задаёт эти значения:"
+        grep -rniE '^[[:space:]]*(PermitRootLogin|PasswordAuthentication)' \
+            "$SSHD_MAIN" "$d" 2>/dev/null | head -5 | sed 's/^/           /' || true
+        ssh_rollback
+        return 1
+    fi
+
+    local why; why=$(ssh_login_blocker "$ADMIN_USER")
+    if [[ -n "$why" ]]; then
+        echo "  [СБОЙ] $ADMIN_USER не сможет войти по ключу: $why"
+        echo "         Поправьте это в $SSHD_MAIN или в $d и повторите."
+        ssh_rollback
+        return 1
+    fi
 
     # Socket-активация (Ubuntu 22.10+): порт держит systemd через ssh.socket,
     # sshd его вообще не открывает, и строка Port в конфиге игнорируется.
@@ -2512,49 +2839,54 @@ comp_ssh() {
         sleep 1
     done
 
-    if [[ -n "$ok" ]] && ssh_daemon_active; then
-        # Порт мог быть таким и до нас — это ничего не доказывает. Проверяем
-        # то, ради чего всё затевалось: закрыты ли root и вход по паролю.
-        local eff_root eff_pass
-        eff_root=$(sshd -T 2>/dev/null | awk '/^permitrootlogin /{print $2}')
-        eff_pass=$(sshd -T 2>/dev/null | awk '/^passwordauthentication /{print $2}')
-        if [[ "$eff_root" != "no" || "$eff_pass" != "no" ]]; then
-            echo "  [СБОЙ] порт применился, но харденинг — нет: root=$eff_root, пароли=$eff_pass"
-            echo "         кто задаёт эти значения:"
-            grep -rniE '^[[:space:]]*(PermitRootLogin|PasswordAuthentication)' \
-                /etc/ssh/sshd_config /etc/ssh/sshd_config.d/ 2>/dev/null | head -5 | sed 's/^/           /'
-            SSH_HARDENED=""
-            return 1
-        fi
-        SSH_HARDENED=1; SSH_PENDING_REBOOT=""
-        echo "  Проверено: sshd слушает порт $SSH_PORT, root и вход по паролю закрыты."
-        return 0
-    fi
-
     # Демон не работает вообще — это авария, откатываемся немедленно
-    if ! ssh_daemon_active; then
-        echo "  [СБОЙ] служба sshd не запущена после перезапуска. Откатываю харденинг."
-        rm -f "$SSH_HARDEN_FILE"
-        systemctl restart ssh >>"$SETUP_LOG" 2>&1 || systemctl restart sshd >>"$SETUP_LOG" 2>&1 || true
-        SSH_HARDENED=""; SSH_PENDING_REBOOT=""
+    if ! ssh_daemon_active || [[ -z "$(current_sshd_ports)" ]]; then
+        echo "  [СБОЙ] sshd не поднялся после перезапуска (см. $SETUP_LOG)."
+        ssh_rollback restart
         return 1
     fi
 
-    if [[ "$want_port" == "$SSH_PORT" ]] && [[ -n "$(current_sshd_ports)" ]]; then
+    SSH_HARDENED=1
+    ssh_snapshot_drop
+    ssh_fail2ban_port
+    if [[ -n "$ok" ]]; then
+        SSH_PENDING_REBOOT=""
+        echo "  Проверено: sshd слушает порт $SSH_PORT, root и вход по паролю закрыты."
+    else
         # Конфиг принят, но демон не перебиндился. Не откатываем — применится на ребуте,
-        # а UFW ниже оставит открытым и старый порт, чтобы не потерять доступ.
-        SSH_HARDENED=1; SSH_PENDING_REBOOT=1
+        # а UFW оставит открытым и старый порт, чтобы не потерять доступ.
+        SSH_PENDING_REBOOT=1
         echo "  [ВНИМАНИЕ] sshd принял конфиг (sshd -T показывает порт $SSH_PORT), но пока слушает старый порт."
         echo "             Новый порт заработает после перезагрузки. Старый порт останется открыт в UFW."
-        return 0
     fi
 
-    echo "  [СБОЙ] sshd не видит порт $SSH_PORT в своём конфиге (sshd -T показывает '${want_port:-?}')."
-    echo "         Значит файл харденинга не читается. Откатываю, чтобы не потерять доступ."
-    rm -f "$SSH_HARDEN_FILE"
-    systemctl restart ssh >>"$SETUP_LOG" 2>&1 || systemctl restart sshd >>"$SETUP_LOG" 2>&1 || true
-    SSH_HARDENED=""; SSH_PENDING_REBOOT=""
+    # При полной установке правила ufw пишутся заново следующим шагом; из меню
+    # старый порт закрывает человек — после того как проверит вход на новом
+    local p
+    if [[ -z "${RH_FULL_INSTALL:-}" ]] && ufw_active; then
+        for p in $old_ports; do
+            [[ "$p" == "$SSH_PORT" ]] && continue
+            ufw_port_open "$p" || continue
+            echo "  Прежний порт $p в ufw пока открыт. Не закрывая это окно, проверьте вход:"
+            echo "      ssh -p $SSH_PORT $ADMIN_USER@${SERVER_IP:-IP_СЕРВЕРА}"
+            echo "  Вошли — закройте старый: sudo ufw delete allow $p/tcp"
+        done
+    fi
+    return 0
+}
+
+# Одно правило ufw; неудачные копятся в UFW_FAILED
+ufw_try() {
+    ufw "$@" >>"$SETUP_LOG" 2>&1 && return 0
+    UFW_FAILED+="${UFW_FAILED:+; }$*"
     return 1
+}
+
+# Правила, которых установщик не создавал: сброс удалит их безвозвратно
+ufw_foreign_rules() {
+    ufw show added 2>/dev/null | grep -E '^ufw ' \
+        | grep -vE "comment '(SSH|HTTP|HTTPS|QUIC / Hysteria2|API panel|node_exporter|extra)'" || true
+    return 0
 }
 
 comp_ufw() {
@@ -2587,29 +2919,40 @@ comp_ufw() {
     sed -i 's|net/ipv4/icmp_echo_ignore_all=0|net/ipv4/icmp_echo_ignore_all=1|' /etc/ufw/sysctl.conf
     # Сброс ufw возвращает before.rules к заводскому — правила против торрентов
     # (и фильтра сетей, если она стоит) вписываем после сброса и до включения.
-    {
-        ufw --force reset
-        ufw default deny incoming
-        ufw default allow outgoing
-        # allow, а не limit: limit режет седьмое подключение за 30 секунд, и
-        # агенты с частыми короткими сессиями упирались в него. Перебор паролей
-        # всё равно невозможен (только ключи), а частых гостей банит fail2ban.
-        for p in $ssh_ports; do ufw allow "$p/tcp" comment 'SSH'; done
-        ufw allow 80/tcp comment 'HTTP'
-        ufw allow 443/tcp comment 'HTTPS'
-        ufw allow 443/udp comment 'QUIC / Hysteria2'
-        ufw allow from "$PANEL_IP" to any port "$NODE_PORT" proto tcp comment 'API panel'
-        ufw allow from "$mon" to any port 9100 proto tcp comment 'node_exporter'
-        for p in ${UFW_EXTRA_PORTS:-}; do ufw allow "$p" comment 'extra'; done
-    } >>"$SETUP_LOG" 2>&1
-    torrent_rules_apply || return 1
-    rkn_rules_reapply || return 1
-    ufw --force enable >>"$SETUP_LOG" 2>&1
-    if ! ufw status 2>/dev/null | head -1 | grep -q 'active'; then
+    UFW_FAILED=""
+    if ! ufw_try --force reset || ! ufw_try default deny incoming || ! ufw_try default allow outgoing; then
+        echo "  [СБОЙ] ufw не принял базовые настройки: $UFW_FAILED (см. $SETUP_LOG). Фаервол выключен."
+        return 1
+    fi
+    # allow, а не limit: limit режет седьмое подключение за 30 секунд, и
+    # агенты с частыми короткими сессиями упирались в него. Перебор паролей
+    # всё равно невозможен (только ключи), а частых гостей банит fail2ban.
+    for p in $ssh_ports; do ufw_try allow "$p/tcp" comment 'SSH' || true; done
+    if [[ -n "$UFW_FAILED" ]]; then
+        # Включить фаервол без порта SSH — потерять сервер
+        echo "  [СБОЙ] порт SSH не открылся: $UFW_FAILED (см. $SETUP_LOG). Фаервол оставлен выключенным."
+        return 1
+    fi
+    ufw_try allow 80/tcp comment 'HTTP' || true
+    ufw_try allow 443/tcp comment 'HTTPS' || true
+    ufw_try allow 443/udp comment 'QUIC / Hysteria2' || true
+    ufw_try allow from "$PANEL_IP" to any port "$NODE_PORT" proto tcp comment 'API panel' || true
+    ufw_try allow from "$mon" to any port 9100 proto tcp comment 'node_exporter' || true
+    for p in ${UFW_EXTRA_PORTS:-}; do ufw_try allow "$p" comment 'extra' || true; done
+    if ! torrent_rules_apply || ! rkn_rules_reapply; then
+        echo "  Фаервол оставлен выключенным."
+        return 1
+    fi
+    ufw --force enable >>"$SETUP_LOG" 2>&1 || true
+    if ! ufw_active; then
         echo "  [СБОЙ] ufw не включился (см. $SETUP_LOG)"
         return 1
     fi
     echo "  Правил против торрентов: $(torrent_rules_count)"
+    if [[ -n "$UFW_FAILED" ]]; then
+        echo "  [СБОЙ] фаервол включён, но часть правил не принята: $UFW_FAILED"
+        return 1
+    fi
     return 0
 }
 
@@ -2699,7 +3042,7 @@ add_keys_to_user() {
     while IFS= read -r k; do
         k=$(echo "$k" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
         [[ -z "$k" || "$k" == \#* ]] && continue
-        if ssh_key_valid "$k"; then
+        if ssh_key_line_valid "$k"; then
             grep -qxF "$k" "$H/.ssh/authorized_keys" || echo "$k" >> "$H/.ssh/authorized_keys"
         else
             echo "  [!] Строка не похожа на SSH-ключ, пропущена: ${k:0:40}..."
@@ -3074,9 +3417,36 @@ n4=$(grep -vc ':' "$TMP/nets"); n6=$(grep -c ':' "$TMP/nets")
   [ -f "$ALLOW" ] && tr -d '\r' < "$ALLOW" | awk '!/^[[:space:]]*(#|$)/ { print $1 }'
 } | sort -u | awk '{ print $1 " nomatch" }' > "$TMP/allow"
 
+# Но побеждает самая узкая запись: сеть из списка ВНУТРИ исключения nomatch не
+# перекрывает, и её адреса блокировались бы. Такие записи убираем.
+freed=0
+if [ -s "$TMP/allow" ]; then
+    if python3 - "$TMP/nets" "$TMP/allow" > "$TMP/nets.free" 2>/dev/null <<'PY'
+import ipaddress, sys
+def net(s):
+    try:
+        return ipaddress.ip_network(s, strict=False)
+    except ValueError:
+        return None
+allow = [n for n in (net(l.split()[0]) for l in open(sys.argv[2]) if l.strip()) if n]
+for line in open(sys.argv[1]):
+    n = net(line.strip())
+    if n and any(n.version == a.version and n.subnet_of(a) for a in allow):
+        continue
+    sys.stdout.write(line)
+PY
+    then
+        freed=$(( $(grep -c . "$TMP/nets") - $(grep -c . "$TMP/nets.free") ))
+        mv "$TMP/nets.free" "$TMP/nets"
+    else
+        log "нет python3: узкие сети внутри исключений не отсеяны"
+    fi
+fi
+
 cat "$TMP/nets" "$TMP/allow" > "$TMP/list"
 msg="сетей: IPv4 $n4, IPv6 $n6, исключений $(grep -c . "$TMP/allow")"
 [ -n "$EXTRA" ] && msg="$msg, запасных источников $extra_ok из $((extra_ok + extra_bad))"
+[ "$freed" -gt 0 ] && msg="$msg, снято ради исключений $freed"
 [ -s "$TMP/skipped" ] && msg="$msg, $(cat "$TMP/skipped")"
 
 if [ "$MODE" = --print ]; then
@@ -3229,7 +3599,7 @@ rkn_write_allow() {
 
 comp_rkn_block() {
     echo ">>> Фильтр сетей сканеров (ipset)..."
-    ufw status 2>/dev/null | head -1 | grep -q 'active' \
+    ufw_active \
         || { echo "  [СБОЙ] ufw не включён — сначала пункт 2 -> 5 (UFW + торренты)"; return 1; }
     apt-get "${APT_WAIT[@]}" install -y ipset >>"$SETUP_LOG" 2>&1 || true
     command -v ipset >/dev/null 2>&1 || { echo "  [СБОЙ] не удалось поставить ipset (см. $SETUP_LOG)"; return 1; }
@@ -3403,6 +3773,16 @@ comp_node() {
     validate_node_version
     echo ">>> Разворачивание Remnanode..."
     mkdir -p /opt/remnanode
+    # Прежний compose — в копию: в нём могли быть ручные правки
+    local compose=/opt/remnanode/docker-compose.yml bak=""
+    if [[ -s "$compose" ]]; then
+        mkdir -p "$RH_BACKUP_DIR"
+        bak="$RH_BACKUP_DIR/docker-compose.yml.$(date +%Y%m%d%H%M%S)"
+        if ! install -m 600 "$compose" "$bak"; then
+            echo "  [СБОЙ] не сохранить копию $compose — не переписываю его"
+            return 1
+        fi
+    fi
     cat <<EOF > /opt/remnanode/docker-compose.yml
 services:
   remnanode:
@@ -3442,6 +3822,10 @@ EOF
         for v in "${vols[@]}"; do
             echo "      - $v" >> /opt/remnanode/docker-compose.yml
         done
+    fi
+    if [[ -n "$bak" ]]; then
+        if cmp -s "$bak" "$compose"; then rm -f "$bak"
+        else echo "  docker-compose.yml изменился, прежний — в $bak"; fi
     fi
     node_dir_perms   # compose — 600 (внутри SECRET_KEY), владелец — $ADMIN_USER
     node_planned "передеплой ноды установщиком"
@@ -3806,8 +4190,6 @@ xray_core_pick_tag() {
 # --force-recreate (RH_NODE_RECREATE). Сторожа предупреждает comp_node.
 comp_xray_fork_menu() {
     local RH_FORCE=1 RH_NODE_RECREATE=1 repo tag a
-    # Без local: выбор запоминается в install.conf (save_state после пункта меню)
-    XRAY_FORK=y
     if [[ -n "${NONINTERACTIVE:-}" ]]; then
         comp_xray_fork || return 1
     else
@@ -3825,6 +4207,9 @@ comp_xray_fork_menu() {
             xray_fork_fetch "$repo" "$tag" || return 1
         fi
     fi
+    # Без local: выбор запоминается в install.conf (save_state после пункта
+    # меню). Только теперь: отказ и сбой скачивания прежний выбор не меняют
+    XRAY_FORK=y
     comp_node || return 1
     echo "  В контейнере сейчас: Xray $(xray_fork_running_version)"
     return 0
@@ -4244,7 +4629,15 @@ comp_xray_client() {
     fi
     systemctl enable xray.service >>"$SETUP_LOG" 2>&1 || true
     systemctl enable --now xray-sub-update.timer >>"$SETUP_LOG" 2>&1 || true
-    if ! ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -qx '127.0.0.1:10808'; then
+    # Конфиг не изменился — скрипт обновления xray не трогает, а служба могла
+    # быть остановлена
+    systemctl is-active --quiet xray.service 2>/dev/null || systemctl start xray.service >>"$SETUP_LOG" 2>&1 || true
+    local i up=""
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        if ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -qx '127.0.0.1:10808'; then up=1; break; fi
+        sleep 1
+    done
+    if [[ -z "$up" ]]; then
         echo "  [СБОЙ] xray не слушает 127.0.0.1:10808"
         return 1
     fi
@@ -4302,6 +4695,15 @@ web_render_site() {
 }
 
 web_render_site_base() {
+    # Чужие имена: обрываем TLS. nginx старше 1.19.4 так не умеет — ему нужен
+    # сертификат, поэтому закрываем соединение сразу после рукопожатия.
+    local note="# Чужие имена: обрываем TLS, сертификат не показываем" deny="    ssl_reject_handshake on;"
+    if ! nginx_can_reject_handshake; then
+        note="# Чужие имена: закрываем соединение без ответа (обрывать TLS умеет nginx с 1.19.4)"
+        deny="    ssl_certificate     $NGINX_SSL/fullchain.pem;
+    ssl_certificate_key $NGINX_SSL/privkey.pem;
+    return 444;"
+    fi
     cat <<EOF
 $NGINX_MARK
 # Сайт ноды: $STUB_NAMES
@@ -4316,11 +4718,11 @@ server {
     }
 }
 
-# Чужие имена: обрываем TLS, сертификат не показываем
+$note
 server {
     listen 127.0.0.1:$SELFSTEAL_PORT ssl http2 proxy_protocol default_server;
     server_name _;
-    ssl_reject_handshake on;
+$deny
 }
 
 server {
@@ -4564,6 +4966,8 @@ node_pull_key() {
 # чтобы человек сверил его с панелью.
 node_pull_known_hosts() {
     local kh="$NODE_PULL_DIR/known_hosts" host="[$PANEL_IP]:${PANEL_SSH_PORT:-$SSH_PORT}" line
+    # Для порта 22 ssh ищет ключ по голому адресу, без скобок и порта
+    [[ "${PANEL_SSH_PORT:-$SSH_PORT}" == 22 ]] && host="$PANEL_IP"
     if [[ -n "${PANEL_HOSTKEY:-}" ]]; then
         line="$host $(awk '{print $1, $2}' <<< "$PANEL_HOSTKEY")"
     else
@@ -4594,6 +4998,18 @@ node_pull_allowed() {
     ssh -p "${PANEL_SSH_PORT:-$SSH_PORT}" -i "$NODE_PULL_DIR/key" -o IdentitiesOnly=yes -o BatchMode=yes \
         -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$NODE_PULL_DIR/known_hosts" \
         -o ConnectTimeout=15 -o LogLevel=ERROR "$NODE_PULL_USER@$PANEL_IP" 2>/dev/null | head -c 2 | grep -q .
+}
+
+# Сертификат теперь не с панели: таймер выключаем, иначе он вернул бы её
+# сертификат и сайт поверх новых
+node_pull_off() {
+    [[ -f "$NODE_PULL_TIMER" ]] || return 0
+    systemctl is-enabled --quiet node-pull.timer 2>/dev/null \
+        || systemctl is-active --quiet node-pull.timer 2>/dev/null || return 0
+    systemctl disable --now node-pull.timer >>"$SETUP_LOG" 2>&1 || true
+    systemctl stop node-pull.service >>"$SETUP_LOG" 2>&1 || true
+    echo "  node-pull выключен: сертификат больше не берётся с панели."
+    return 0
 }
 
 comp_node_pull() {
@@ -4720,6 +5136,7 @@ page_install() {
 # Пусто означает panel: так ставились все ноды до появления выбора.
 
 CERT_NAME="remnawave-node"          # имя сертификата в certbot
+LE_RENEWAL="/etc/letsencrypt/renewal"
 
 cert_mode() {
     case "${CERT_MODE:-}" in
@@ -4737,7 +5154,11 @@ cert_names() {
 
 # Подгонка встроенного конфига сайта под источник сертификата
 cert_site_filter() {
-    case "$(cert_mode)" in
+    local mode; mode=$(cert_mode)
+    # Переход на сертификат панели: пока она его не отдала, Let's Encrypt должен
+    # продлеваться — проверку на порту 80 оставляем
+    [[ "$mode" == panel && -f "$LE_RENEWAL/$CERT_NAME.conf" ]] && mode=letsencrypt
+    case "$mode" in
         letsencrypt)
             # certbot кладёт файл проверки в ACME_ROOT, отдаёт его порт 80
             awk -v root="$ACME_ROOT" '
@@ -4790,8 +5211,20 @@ cert_dns_mismatch() {
     return 0
 }
 
+# Продление Let's Encrypt выключаем, когда сертификат берётся из другого места:
+# иначе certbot при продлении положил бы свой поверх. Настройку продления
+# certbot не удаляем, а откладываем — на случай возврата.
+cert_le_off() {
+    local conf="$LE_RENEWAL/$CERT_NAME.conf"
+    [[ -f "$conf" || -f "$CERT_HOOK" ]] || return 0
+    [[ -f "$conf" ]] && mv -f "$conf" "$conf.off"
+    rm -f "$CERT_HOOK"
+    echo "  Продление Let's Encrypt для этой ноды выключено."
+    return 0
+}
+
 comp_cert_le() {
-    local n bad args=()
+    local n bad args=() back=""
     echo ">>> Сертификат Let's Encrypt для: $(cert_names)"
     [[ -n "${SERVER_IP:-}" ]] || get_server_ip || true
     bad=$(cert_dns_mismatch | tr '\n' ' ')
@@ -4802,17 +5235,23 @@ comp_cert_le() {
     fi
     install -d -m 755 "$ACME_ROOT"
     cert_write_hook
+    if [[ -f "$LE_RENEWAL/$CERT_NAME.conf.off" && ! -f "$LE_RENEWAL/$CERT_NAME.conf" ]]; then
+        mv -f "$LE_RENEWAL/$CERT_NAME.conf.off" "$LE_RENEWAL/$CERT_NAME.conf"
+        back=1
+    fi
     for n in $(cert_names); do args+=(-d "$n"); done
     if ! certbot certonly --non-interactive --agree-tos --register-unsafely-without-email \
             --webroot -w "$ACME_ROOT" --cert-name "$CERT_NAME" --keep-until-expiring \
             --renew-with-new-domains --deploy-hook "$CERT_HOOK" "${args[@]}" >>"$SETUP_LOG" 2>&1; then
         echo "  [СБОЙ] сертификат не выдан. Проверьте, что имена указывают на этот сервер"
         echo "         и порт 80 открыт снаружи, затем: меню, пункт 2 -> 4."
-        echo "         До этого сайт работает с временным сертификатом. Причина: $SETUP_LOG"
+        echo "         До этого сайт работает с прежним сертификатом. Причина: $SETUP_LOG"
+        [[ -z "$back" ]] || cert_le_off
         return 1
     fi
     "$CERT_HOOK" || { echo "  [СБОЙ] сертификат получен, но не встал в nginx"; return 1; }
     systemctl enable --now certbot.timer >>"$SETUP_LOG" 2>&1 || true
+    node_pull_off
     echo "  Сертификат получен и подключён, обновляться будет сам (certbot.timer)."
     return 0
 }
@@ -4820,10 +5259,21 @@ comp_cert_le() {
 # Шаг после сайта: сертификат из выбранного источника
 comp_cert() {
     case "$(cert_mode)" in
-        letsencrypt) comp_cert_le ;;
-        manual) echo "  Положите сертификат в $NGINX_SSL/fullchain.pem и privkey.pem (600), затем: systemctl reload nginx" ;;
-        *) comp_node_pull ;;
+        letsencrypt) comp_cert_le || return 1 ;;
+        manual)
+            node_pull_off
+            cert_le_off
+            echo "  Положите сертификат в $NGINX_SSL/fullchain.pem и privkey.pem (600), затем: systemctl reload nginx" ;;
+        *)
+            comp_node_pull || return 1
+            if [[ -z "${NODE_PULL_PENDING:-}" ]]; then
+                cert_le_off
+            elif [[ -f "$LE_RENEWAL/$CERT_NAME.conf" ]]; then
+                echo "  До этого работает и продлевается прежний сертификат Let's Encrypt."
+                echo "  Когда панель отдаст набор, повторите пункт 2 -> 4 — продление выключится."
+            fi ;;
     esac
+    return 0
 }
 
 # ===== lib/80-notify.sh ================================================
@@ -5661,6 +6111,7 @@ full_install() {
             REMNANODE_VERSION=""
             CERT_MODE=""; STUB_NAMES=""; XRAY_FORK=""; MONITOR_IP=""; INSTALL_MONITOR=""
             SETUP_TG=""; TG_BOT_TOKEN=""; TG_CHAT_ID=""; TG_TOPIC_ID=""; TG_PROXY=""
+            PANEL_SSH_PORT=""
         else
             USE_SAVED_YES=1
         fi
@@ -5679,10 +6130,16 @@ full_install() {
     [[ -n "${USE_SAVED_YES:-}" && -n "${CERT_MODE:-}" ]] || ask_cert_mode
 
     ui_section "Шаг 3 из 5. Доступ по SSH"
+    # Чистый сервер со стандартным портом: предлагаем случайный, а не 22
+    if [[ -z "$NONINTERACTIVE" && "$SSH_PORT" == 22 && ! -f "$SSH_HARDEN_FILE" ]]; then
+        SSH_PORT=$(random_ssh_port); SSH_PORT_RANDOM="$SSH_PORT"
+        ui_info "порт SSH лучше сменить: предложен случайный; откройте его и в сетевом экране хостера, если он есть"
+    fi
     ask_ssh_params
     ui_info "учётка «$ADMIN_USER», порт $SSH_PORT; вход под root и по паролю будут закрыты"
+    # И с файлом ответов: с кривым ключом установка закрыла бы вход на сервер
+    ask_ssh_key || return 1
     if [[ -z "$NONINTERACTIVE" ]]; then
-        ask_ssh_key || return 1
         ask_extra_keys
         ask_agent_key
     fi
@@ -5691,7 +6148,7 @@ full_install() {
     if [[ -z "$NONINTERACTIVE" ]]; then
         # Повторная установка с сохранёнными ответами: набор уже выбран
         if [[ -n "${USE_SAVED_YES:-}" && -n "${INSTALL_WARP:-}" && -n "${INSTALL_PSIPHON:-}" ]]; then
-            kit_apply full
+            kit_apply base
             ui_info "набор — как в прошлый раз"
         else
             ask_kit
@@ -5765,7 +6222,7 @@ full_install() {
         else
             ui_ok "apt сейчас свободен — значит, дело не в блокировке"
             ui_info "причина — в строках под упавшим шагом выше; целиком в логе:"
-            ui_info "  grep -A40 '=== ШАГ: Пакеты' $SETUP_LOG"
+            ui_info "  grep -A40 '=== ШАГ: Пакеты' $SETUP_LOG | tail -41"
         fi
         echo
         ui_info "ничего не сломано: SSH не менялся, сервер в том же состоянии,"
@@ -5777,7 +6234,11 @@ full_install() {
     do_step "Пользователь $ADMIN_USER" comp_user
     [[ -n "${AGENT_SSH_KEYS:-}" ]] && do_step "Учётка ИИ-агента" comp_agent || skip_step "Учётка ИИ-агента (ключ не задан)"
     do_step "Ключи сервера" comp_hostkeys
+    sshd_rundir
+    local ssh_was; ssh_was=$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}' || true)
     do_step "Харденинг SSH" comp_ssh
+    # Порт не сменился — дальше (fail2ban, отчёт) в ходу прежний
+    if [[ -z "$SSH_HARDENED" && -n "$ssh_was" ]]; then SSH_PORT="$ssh_was"; save_state; fi
     do_step "fail2ban" comp_fail2ban
     do_step "Автообновления безопасности" comp_autoupdates
     do_step "UFW-фаервол + блокировка торрентов" comp_ufw
@@ -5803,7 +6264,8 @@ full_install() {
     do_step "Сайт ноды в nginx" comp_web_site
     case "$(cert_mode)" in
         letsencrypt) do_step "Сертификат Let's Encrypt" comp_cert ;;
-        manual)      skip_step "Сертификат (положите свой в $NGINX_SSL)" ;;
+        manual)      comp_cert >>"$SETUP_LOG" 2>&1 || true
+                     skip_step "Сертификат (положите свой в $NGINX_SSL)" ;;
         *)           do_step "node-pull (сертификат и сайт с панели)" comp_cert ;;
     esac
     # После WARP и Psiphon: проверяет выходы, которые реально поставились
@@ -5841,8 +6303,15 @@ full_install() {
         ui_warn "перезагрузка отключена (AUTO_REBOOT=n): новое ядро и порт SSH заработают после reboot"
         return
     fi
-    echo "Перезагрузка через 10 секунд (Ctrl+C — отменить)..."
-    sleep 10
+    # Пароль показан один раз, а после перезагрузки экрана уже нет
+    if [[ -n "$NONINTERACTIVE" && -t 0 && -t 1 && "$ADMIN_PASS_SOURCE" == "generated" && -n "$ADMIN_PASS" ]]; then
+        ui_warn "сохраните пароль учётки — он выше и больше нигде не записан"
+        read -rp "Перезагрузка через 2 минуты. Enter — сразу, Ctrl+C — отменить: " -t 120 _ || true
+        echo
+    else
+        echo "Перезагрузка через 10 секунд (Ctrl+C — отменить)..."
+        sleep 10
+    fi
     reboot
 }
 
@@ -5927,6 +6396,7 @@ repair_node_pull() {
     systemctl enable --now node-pull.timer >>"$SETUP_LOG" 2>&1 || true
     if "$NODE_PULL_BIN"; then
         echo "  node-pull отработал."
+        cert_le_off   # сертификат уже с панели: прежний источник больше не нужен
         return 0
     fi
     echo "  [СБОЙ] node-pull не забрал набор: journalctl -t node-pull -n 5"
@@ -6006,7 +6476,7 @@ repair_build_plan() {
         repair_note "Уведомления — Telegram на этой ноде не настроен (пункт 2 -> 11)"
     fi
 
-    if [[ -f "$NODE_PULL_DIR/key" && -n "${PANEL_IP:-}" ]]; then
+    if [[ "$(cert_mode)" == panel && -f "$NODE_PULL_DIR/key" && -n "${PANEL_IP:-}" ]]; then
         repair_add repair_node_pull "node-pull" \
             "перезапишет скрипт и таймер node-pull (ключ ноды не меняется), включит таймер и заберёт набор"
     elif [[ "$(cert_mode)" == panel ]]; then
@@ -6460,17 +6930,18 @@ rh_check() {
     rhc_sect "Фаервол"
     # ----------------------------------------------------------------------
     local rhc_p rhc_ipv6
-    if ufw status 2>/dev/null | head -1 | grep -q 'active'; then
+    if ufw_active; then
+        local rhc_ufw; rhc_ufw=$(LC_ALL=C ufw status 2>/dev/null || true)
         rhc_ok "ufw включён"
         for rhc_p in $(rhc_ports); do
-            if ufw status 2>/dev/null | grep -qE "(^| )$rhc_p/tcp"; then
+            if grep -qE "^$rhc_p(/tcp)?[[:space:]].*(ALLOW|LIMIT)" <<< "$rhc_ufw"; then
                 rhc_ok "SSH-порт $rhc_p открыт в ufw"
             else
                 rhc_bad "SSH-порт $rhc_p НЕ открыт в ufw — после разрыва сессии не зайти"
-                rhc_fix "ufw: ufw limit $rhc_p/tcp"
+                rhc_fix "ufw: sudo ufw allow $rhc_p/tcp comment 'SSH'"
             fi
         done
-        if ufw status 2>/dev/null | grep -q "$rhc_np"; then
+        if grep -qE "^$rhc_np(/tcp)?[[:space:]].*ALLOW" <<< "$rhc_ufw"; then
             rhc_ok "порт ноды $rhc_np есть в правилах"
         else
             rhc_bad "порт ноды $rhc_np не открыт — панель не достучится"
@@ -6483,9 +6954,9 @@ rh_check() {
         local rhc_l rhc_closed=""
         while read -r rhc_l; do
             [[ -z "$rhc_l" ]] && continue
-            ufw status 2>/dev/null | grep -qE "^${rhc_l}([[:space:]]|$)" && continue
+            grep -qE "^${rhc_l}([[:space:]]|$)" <<< "$rhc_ufw" && continue
             # ufw allow 443 (без протокола) открывает и tcp, и udp
-            ufw status 2>/dev/null | grep -qE "^${rhc_l%/*}([[:space:]]|$)" && continue
+            grep -qE "^${rhc_l%/*}([[:space:]]|$)" <<< "$rhc_ufw" && continue
             rhc_closed+=" $rhc_l"
         done < <(ss -H -lntp 2>/dev/null | sed 's/^/tcp /' | grep -E 'users:\(\("(rw-core|xray)"' \
                  | awk '$5 ~ /^(0\.0\.0\.0|\*|\[::\]):/ {split($5,a,":"); print a[length(a)] "/" $1}' | sort -u)
@@ -6833,9 +7304,11 @@ rh_check() {
             rhc_pp=$(grep -m1 '^PANEL=' "$NODE_PULL_BIN" | cut -d= -f2)
             rhc_pport=$(grep -m1 '^PORT=' "$NODE_PULL_BIN" | cut -d= -f2)
             rhc_info "проверяю, пускает ли панель $rhc_pp ключ этой ноды..."
-            if ssh -p "${rhc_pport:-22}" -i "$NODE_PULL_DIR/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            # Не «ssh | head | grep -q» в условии: head закрывает канал после двух
+            # байт, и из-за pipefail удачный ответ выглядел бы отказом
+            if [[ $(ssh -p "${rhc_pport:-22}" -i "$NODE_PULL_DIR/key" -o IdentitiesOnly=yes -o BatchMode=yes \
                    -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$NODE_PULL_DIR/known_hosts" \
-                   -o ConnectTimeout=15 -o LogLevel=ERROR "$NODE_PULL_USER@$rhc_pp" 2>/dev/null | head -c 2 | grep -q .; then
+                   -o ConnectTimeout=15 -o LogLevel=ERROR "$NODE_PULL_USER@$rhc_pp" 2>/dev/null | head -c 2 | wc -c) -gt 0 ]]; then
                 rhc_ok "панель отдаёт набор этой ноде"
             else
                 rhc_bad "панель НЕ отдаёт набор: нет строки ключа на панели, сменился IP или ключ панели"
@@ -6997,8 +7470,10 @@ rh_check() {
         rhc_warn "unattended-upgrades не установлен"
         rhc_fix "автообновления: меню, пункт 2 -> 13"
     fi
-    rhc_sec=$(rhc_num "$(apt-get -s upgrade 2>/dev/null | grep -c '^Inst.*security')")
-    if [[ "$rhc_sec" -gt 0 ]]; then
+    local rhc_apt
+    if ! rhc_apt=$(apt-get -s upgrade 2>/dev/null); then
+        rhc_warn "не удалось узнать про обновления: apt-get -s upgrade завершился ошибкой"
+    elif rhc_sec=$(rhc_num "$(grep -c '^Inst.*security' <<< "$rhc_apt")"); [[ "$rhc_sec" -gt 0 ]]; then
         rhc_warn "ждут установки обновлений безопасности: $rhc_sec"
     else
         rhc_ok "обновления безопасности установлены"
@@ -7062,7 +7537,55 @@ comp_agent_menu() {
 }
 
 # Пункт 8 делает два шага подряд — оборачиваем, чтобы тоже шло через menu_step
-comp_user_and_ssh() { comp_user && comp_ssh; }
+comp_user_and_ssh() {
+    local rc=0 was="$SSH_PORT"
+    SSH_PARAMS_ASKED=""   # выбран пункт меню — спрашиваем заново, даже второй раз за запуск
+    comp_user || rc=1
+    # В меню нет итогового отчёта: сгенерированный пароль показываем здесь
+    if [[ "$ADMIN_PASS_SOURCE" == generated && -n "$ADMIN_PASS" ]]; then
+        ui_kv "пароль $ADMIN_USER" "$ADMIN_PASS"
+        ui_warn "сохраните его: показан один раз, нужен для аварийной консоли хостера"
+        ADMIN_PASS=""; ADMIN_PASS_SOURCE="kept"
+    fi
+    if [[ "$rc" == 0 ]] && comp_ssh; then return 0; fi
+    SSH_PORT="$was"       # порт не сменился — и запоминать новый нельзя
+    return 1
+}
+
+# Порт или диапазон, который примет ufw: 8443, 8443/tcp, 1000:2000/udp
+ufw_port_spec() {
+    [[ "$1" =~ ^([0-9]+)(:([0-9]+))?(/(tcp|udp))?$ ]] || return 1
+    local a="${BASH_REMATCH[1]}" b="${BASH_REMATCH[3]}" proto="${BASH_REMATCH[5]}"
+    ssh_port_number "$a" || return 1
+    [[ -z "$b" ]] && return 0
+    ssh_port_number "$b" && (( a < b )) && [[ -n "$proto" ]] && return 0
+    return 1
+}
+
+# Пункт 5 пишет правила ufw заново. Чужие правила сброс удалит — спрашиваем
+comp_ufw_menu() {
+    local own ans ports p bad
+    own=$(ufw_foreign_rules)
+    if [[ -n "$own" ]]; then
+        echo "  В ufw есть правила, добавленные не установщиком. Сброс их удалит:"
+        sed 's/^/    /' <<< "$own"
+        echo "  Порты из ответа ниже откроются для всех адресов. Правила с «from» после"
+        echo "  сброса верните командами из этого списка."
+        while true; do
+            read -ep "  Какие порты оставить открытыми, через пробел, например 8443/tcp 8443/udp (минус — никакие) [${UFW_EXTRA_PORTS:-никакие}]: " ports || ports=""
+            bad=""
+            [[ "$ports" == "-" ]] && break
+            for p in $ports; do ufw_port_spec "$p" || bad+=" $p"; done
+            [[ -z "$bad" ]] && break
+            ui_warn "не похоже на порт:$bad"
+        done
+        read -ep "  Сбросить и записать правила заново? [y/N]: " ans || ans=""
+        [[ "$ans" =~ ^[Yy]$ ]] || { echo "  Отменено, ничего не менял."; return 0; }
+        if [[ "$ports" == "-" ]]; then UFW_EXTRA_PORTS=""
+        elif [[ -n "$ports" ]]; then UFW_EXTRA_PORTS="$ports"; fi
+    fi
+    comp_ufw
+}
 
 # Диагностика из меню. Обязательно в подоболочке и обязательно внутри "if":
 # rh_check штатно возвращает 1, когда нашла проблемы, и снимает себе set -e.
@@ -7161,7 +7684,7 @@ components_menu() {
              2) menu_step "Docker"               comp_docker ;;
              3) menu_step "Нода (передеплой)"    comp_node_menu ;;
              4) menu_step "Сайт и сертификат" comp_web_menu ;;
-             5) menu_step "UFW + торренты"       comp_ufw ;;
+             5) menu_step "UFW + торренты"       comp_ufw_menu ;;
              6) menu_step "Sysctl-тюнинг"        comp_sysctl ;;
              7) menu_step "Swap"                 comp_swap ;;
              8) menu_step "Юзер + SSH-харденинг" comp_user_and_ssh ;;

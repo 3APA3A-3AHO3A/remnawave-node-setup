@@ -242,7 +242,15 @@ comp_xray_client() {
     fi
     systemctl enable xray.service >>"$SETUP_LOG" 2>&1 || true
     systemctl enable --now xray-sub-update.timer >>"$SETUP_LOG" 2>&1 || true
-    if ! ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -qx '127.0.0.1:10808'; then
+    # Конфиг не изменился — скрипт обновления xray не трогает, а служба могла
+    # быть остановлена
+    systemctl is-active --quiet xray.service 2>/dev/null || systemctl start xray.service >>"$SETUP_LOG" 2>&1 || true
+    local i up=""
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        if ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -qx '127.0.0.1:10808'; then up=1; break; fi
+        sleep 1
+    done
+    if [[ -z "$up" ]]; then
         echo "  [СБОЙ] xray не слушает 127.0.0.1:10808"
         return 1
     fi

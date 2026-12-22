@@ -27,6 +27,7 @@ full_install() {
             REMNANODE_VERSION=""
             CERT_MODE=""; STUB_NAMES=""; XRAY_FORK=""; MONITOR_IP=""; INSTALL_MONITOR=""
             SETUP_TG=""; TG_BOT_TOKEN=""; TG_CHAT_ID=""; TG_TOPIC_ID=""; TG_PROXY=""
+            PANEL_SSH_PORT=""
         else
             USE_SAVED_YES=1
         fi
@@ -45,10 +46,16 @@ full_install() {
     [[ -n "${USE_SAVED_YES:-}" && -n "${CERT_MODE:-}" ]] || ask_cert_mode
 
     ui_section "Шаг 3 из 5. Доступ по SSH"
+    # Чистый сервер со стандартным портом: предлагаем случайный, а не 22
+    if [[ -z "$NONINTERACTIVE" && "$SSH_PORT" == 22 && ! -f "$SSH_HARDEN_FILE" ]]; then
+        SSH_PORT=$(random_ssh_port); SSH_PORT_RANDOM="$SSH_PORT"
+        ui_info "порт SSH лучше сменить: предложен случайный; откройте его и в сетевом экране хостера, если он есть"
+    fi
     ask_ssh_params
     ui_info "учётка «$ADMIN_USER», порт $SSH_PORT; вход под root и по паролю будут закрыты"
+    # И с файлом ответов: с кривым ключом установка закрыла бы вход на сервер
+    ask_ssh_key || return 1
     if [[ -z "$NONINTERACTIVE" ]]; then
-        ask_ssh_key || return 1
         ask_extra_keys
         ask_agent_key
     fi
@@ -57,7 +64,7 @@ full_install() {
     if [[ -z "$NONINTERACTIVE" ]]; then
         # Повторная установка с сохранёнными ответами: набор уже выбран
         if [[ -n "${USE_SAVED_YES:-}" && -n "${INSTALL_WARP:-}" && -n "${INSTALL_PSIPHON:-}" ]]; then
-            kit_apply full
+            kit_apply base
             ui_info "набор — как в прошлый раз"
         else
             ask_kit
@@ -131,7 +138,7 @@ full_install() {
         else
             ui_ok "apt сейчас свободен — значит, дело не в блокировке"
             ui_info "причина — в строках под упавшим шагом выше; целиком в логе:"
-            ui_info "  grep -A40 '=== ШАГ: Пакеты' $SETUP_LOG"
+            ui_info "  grep -A40 '=== ШАГ: Пакеты' $SETUP_LOG | tail -41"
         fi
         echo
         ui_info "ничего не сломано: SSH не менялся, сервер в том же состоянии,"
@@ -143,7 +150,11 @@ full_install() {
     do_step "Пользователь $ADMIN_USER" comp_user
     [[ -n "${AGENT_SSH_KEYS:-}" ]] && do_step "Учётка ИИ-агента" comp_agent || skip_step "Учётка ИИ-агента (ключ не задан)"
     do_step "Ключи сервера" comp_hostkeys
+    sshd_rundir
+    local ssh_was; ssh_was=$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}' || true)
     do_step "Харденинг SSH" comp_ssh
+    # Порт не сменился — дальше (fail2ban, отчёт) в ходу прежний
+    if [[ -z "$SSH_HARDENED" && -n "$ssh_was" ]]; then SSH_PORT="$ssh_was"; save_state; fi
     do_step "fail2ban" comp_fail2ban
     do_step "Автообновления безопасности" comp_autoupdates
     do_step "UFW-фаервол + блокировка торрентов" comp_ufw
@@ -169,7 +180,8 @@ full_install() {
     do_step "Сайт ноды в nginx" comp_web_site
     case "$(cert_mode)" in
         letsencrypt) do_step "Сертификат Let's Encrypt" comp_cert ;;
-        manual)      skip_step "Сертификат (положите свой в $NGINX_SSL)" ;;
+        manual)      comp_cert >>"$SETUP_LOG" 2>&1 || true
+                     skip_step "Сертификат (положите свой в $NGINX_SSL)" ;;
         *)           do_step "node-pull (сертификат и сайт с панели)" comp_cert ;;
     esac
     # После WARP и Psiphon: проверяет выходы, которые реально поставились
@@ -207,7 +219,14 @@ full_install() {
         ui_warn "перезагрузка отключена (AUTO_REBOOT=n): новое ядро и порт SSH заработают после reboot"
         return
     fi
-    echo "Перезагрузка через 10 секунд (Ctrl+C — отменить)..."
-    sleep 10
+    # Пароль показан один раз, а после перезагрузки экрана уже нет
+    if [[ -n "$NONINTERACTIVE" && -t 0 && -t 1 && "$ADMIN_PASS_SOURCE" == "generated" && -n "$ADMIN_PASS" ]]; then
+        ui_warn "сохраните пароль учётки — он выше и больше нигде не записан"
+        read -rp "Перезагрузка через 2 минуты. Enter — сразу, Ctrl+C — отменить: " -t 120 _ || true
+        echo
+    else
+        echo "Перезагрузка через 10 секунд (Ctrl+C — отменить)..."
+        sleep 10
+    fi
     reboot
 }

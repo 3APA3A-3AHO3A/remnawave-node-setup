@@ -6,7 +6,7 @@
 sudo bash setup.sh --check
 ```
 
-Полный лог установки: `/var/log/node-setup.log`.
+Полный лог установки: `/var/log/node-setup.log`. Новые запуски дописываются в конец.
 
 ## Не могу войти по SSH
 

@@ -1492,6 +1492,14 @@ grep -qx '203.0.113.10 nomatch' <<< "$OUT" && grep -qx '10.0.5.7 nomatch' <<< "$
     && ok "IP панели и свои исключения не блокируются (nomatch)" || bad "исключений нет в наборе"
 [[ ! -e "$RK/ipset.log" && ! -e "$RK/save.list" ]] && ok "--print ничего не меняет" || bad "--print тронул ipset или файлы"
 
+# Исключение-подсеть: более узкие записи списка внутри неё nomatch не перекрыл бы
+cp "$RK/allow" "$RK/allow.one"; printf '10.0.0.0/21\n2a00:1::/31\n' >> "$RK/allow"
+OUT=$(rkrun "a.list b.list" --print)
+if ! grep -qE '^10\.0\.[1-7]\.0/24$|^2a00:1::/32$' <<< "$OUT" && grep -qx '10.0.8.0/24' <<< "$OUT" && grep -qx '10.0.0.0/21 nomatch' <<< "$OUT" \
+   && grep -q 'снято ради исключений 8' <<< "$OUT"; then ok "узкие сети внутри исключения из набора убираются"
+else bad "исключение-подсеть: $(grep -E '^10\.0\.[0-9]\.|2a00|снято' <<< "$OUT" | head)"; fi
+mv "$RK/allow.one" "$RK/allow"
+
 # Запасной источник: годный берётся, короткий и несуществующий пропускаются,
 # обновление по основным спискам при этом идёт
 for i in $(seq 1 30); do echo "192.0.$i.1"; done > "$RK/lists/x.txt"; echo "192.0.99.0/24" >> "$RK/lists/x.txt"
@@ -1840,6 +1848,164 @@ else bad "страница сайта: $R, разных $N"; fi
 R=$(RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"; STUB_ROOT="'"$PG"'/www"; STUB_NAMES="a.example.com b.example.com"; page_install; A=$(cat "$STUB_ROOT/index.html"); page_install; [[ "$A" == "$(cat "$STUB_ROOT/index.html")" ]] && echo ТА-ЖЕ' 2>&1)
 [[ "$R" == ТА-ЖЕ ]] && ok "лежащая страница не заменяется" || bad "page_install: $R"
 rm -rf "$PG"
+
+# --------------------------------------------------------------------------
+head_ "37. Вход по SSH не теряется"
+# --------------------------------------------------------------------------
+KD=$(mktemp -d)
+ssh-keygen -q -t ed25519 -N '' -C you@host -f "$KD/k"
+KEY=$(cat "$KD/k.pub")
+kv() { RH_LIB_ONLY=1 K="$1" bash -c 'source "'"$ROOT"'/setup.sh"; '"${2:-ssh_key_valid}"' "$K" && echo ДА || echo НЕТ' 2>&1; }
+if [[ "$(kv "$KEY")$(kv "$(cat "$KD/k")")$(kv "foo $KEY")$(kv "$KEY"$'\n'"$KEY")$(kv "${KEY:0:40}")" == ДАНЕТНЕТНЕТНЕТ ]]; then
+    ok "ключ: приватный, обрезанный, с лишним словом и две строки сразу не проходят"
+else bad "ssh_key_valid принимает лишнее"; fi
+[[ "$(kv "from=\"198.51.100.0/24\",restrict,pty $KEY" ssh_key_line_valid)$(kv "foo $KEY" ssh_key_line_valid)" == ДАНЕТ ]] \
+    && ok "дополнительный ключ может быть с параметрами sshd" || bad "ssh_key_line_valid"
+R=$(RH_LIB_ONLY=1 K="  $KEY"$'\r\n' bash -c 'source "'"$ROOT"'/setup.sh"; NONINTERACTIVE=1; SSH_PUBLIC_KEY="$K"; ask_ssh_key && printf "[%s]" "$SSH_PUBLIC_KEY"' 2>&1)
+[[ "$R" == "[$KEY]" ]] && ok "пробелы и перевод строки из Windows по краям ключа убираются" || bad "ключ с пробелами: $R"
+
+R=$(RH_LIB_ONLY=1 bash -c '
+    source "'"$ROOT"'/setup.sh"
+    SERVER_LABEL=T; PANEL_IP=198.51.100.9; REMNA_SECRET=s; STUB_NAMES=www.example.com; MONITOR_IP=198.51.100.9
+    SSH_PUBLIC_KEY="ssh-ed25519 AAAAOBREZANO"; ADMIN_USER=deploy; SSH_PORT=45123; NONINTERACTIVE=1; AUTO_REBOOT=n
+    INSTALL_STATE=$(mktemp); SETUP_LOG=$(mktemp); REPORT_FILE=$(mktemp); SETUP_TG=n
+    rh_preflight() { return 0; }; get_server_ip() { return 0; }; sleep() { :; }; reboot() { echo РЕБУТ; }
+    rh_step_exec() { echo "ШАГ $1"; }; print_summary() { :; }
+    if full_install; then echo ПОШЛА; else echo СТОП; fi' 2>&1)
+grep -q 'СБОЙ.*SSH_PUBLIC_KEY' <<< "$R" && grep -qx СТОП <<< "$R" && ! grep -qE '^ШАГ|РЕБУТ' <<< "$R" \
+    && ok "кривой ключ в файле ответов останавливает установку до первого шага" || bad "кривой ключ в файле ответов: $R"
+
+# comp_ssh на временном дереве. sshd — заглушка: читает те же файлы и берёт
+# первое встреченное значение; «запущен» на порту из $D/live
+sshrun() {   # $1 — подмены и условия
+    rm -rf "$KD/e"; mkdir -p "$KD/e/d" "$KD/e/home/.ssh"
+    printf 'Include /etc/ssh/sshd_config.d/*.conf\nPort 2200\n' > "$KD/e/main"
+    printf 'PermitRootLogin no\nPasswordAuthentication no\n# прежний\n' > "$KD/e/d/00-hardening.conf"
+    printf 'PasswordAuthentication yes\n' > "$KD/e/d/50-cloud-init.conf"
+    echo "$KEY" > "$KD/e/home/.ssh/authorized_keys"; echo 2200 > "$KD/e/live"; : > "$KD/e/calls"
+    echo '2200/tcp ALLOW Anywhere # SSH' > "$KD/e/ufw"
+    printf '# Общий образец для нод\n[DEFAULT]\nbantime = 1h\n[sshd]\nport     = 2200\n[recidive]\nmaxretry = 5\n' > "$KD/e/jail"
+    tar -cf "$KD/e/before.tar" -C "$KD/e" main d
+    RH_LIB_ONLY=1 bash -c '
+        source "'"$ROOT"'/setup.sh"
+        D="'"$KD"'/e"; SETUP_LOG="$D/log"; SSHD_MAIN="$D/main"; SSH_HARDEN_FILE="$D/d/00-hardening.conf"; FAIL2BAN_JAIL="$D/jail"
+        ADMIN_USER=deploy; SSH_PORT=45123; SSH_PARAMS_ASKED=1; SERVER_IP=198.51.100.7
+        getent() { echo "deploy:x:1000:1000::$D/home:/bin/bash"; }; sleep() { :; }; sshd_rundir() { :; }
+        cfg() { cat "$D"/d/*.conf "$D/main"; }
+        sshd() { [[ "$1" == -t ]] && return 0
+                 cfg | awk "tolower(\$1)==\"port\"{print \"port \" \$2} tolower(\$1)==\"permitrootlogin\"&&!r++{print \"permitrootlogin \" \$2} tolower(\$1)==\"passwordauthentication\"&&!q++{print \"passwordauthentication \" \$2}
+                              tolower(\$1)==\"port\"{print \"listenaddress 0.0.0.0:\" \$2} tolower(\$1)~/^(allowusers|denyusers|authorizedkeysfile|pubkeyauthentication)\$/{print tolower(\$1) \" \" \$2}"; }
+        ss() { local p; for p in $(cat "$D/live"); do echo "LISTEN 0 128 0.0.0.0:$p 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))"; done; [[ -z "${BUSY:-}" ]] || echo "LISTEN 0 128 0.0.0.0:$BUSY 0.0.0.0:* users:((\"python3\",pid=9,fd=3))"; }
+        systemctl() { echo "systemctl $*" >> "$D/calls"
+                      case "$*" in "restart ssh") if [[ -n "${DEAD:-}" ]] && grep -q 45123 "$D/d/00-hardening.conf"; then : > "$D/live"; else sshd -T | awk "/^port/{print \$2}" > "$D/live"; fi ;;
+                                   is-active*) [[ -s "$D/live" ]] ;; is-enabled*|"cat ssh.socket") return 1 ;; esac; }
+        ufw() { case "$1" in status) echo "${UFW_STATUS:-Status: active}"; cat "$D/ufw" ;;
+                    allow) [[ -z "${UFW_BAD:-}" ]] || return 1; echo "$2 ALLOW Anywhere # SSH" >> "$D/ufw" ;;
+                    delete) sed -i "\|^$3 |d" "$D/ufw" ;; esac; }
+        '"$1"'
+        if comp_ssh; then echo ИТОГ=OK; else echo ИТОГ=СБОЙ; fi' 2>&1
+}
+same_as_before() { mkdir -p "$KD/e/b"; tar -xf "$KD/e/before.tar" -C "$KD/e/b"; diff -r "$KD/e/b/main" "$KD/e/main" && diff -r "$KD/e/b/d" "$KD/e/d"; }
+R=$(sshrun '')
+if grep -qx ИТОГ=OK <<< "$R" && [[ "$(cat "$KD/e/live")" == 45123 ]] && grep -q '^45123/tcp ALLOW' "$KD/e/ufw" && grep -q '^2200/tcp' "$KD/e/ufw" \
+   && grep -qE '^port +=[ ]*45123$' "$KD/e/jail" && grep -q 'ufw delete allow 2200/tcp' <<< "$R"; then
+    ok "смена порта: новый открыт в ufw, fail2ban следит за ним, про старый сказано"
+else bad "смена порта SSH: $R / $(cat "$KD/e/ufw" "$KD/e/jail")"; fi
+R=$(sshrun 'UFW_BAD=1')
+grep -qx ИТОГ=СБОЙ <<< "$R" && same_as_before >/dev/null && ! grep -q restart "$KD/e/calls" \
+    && ok "порт не открылся в ufw — SSH не тронут" || bad "ufw отказал: $R"
+R=$(sshrun 'UFW_STATUS="Status: inactive"')
+grep -qx ИТОГ=OK <<< "$R" && ! grep -q 45123 "$KD/e/ufw" && ok "фаервол выключен — правил не добавляем" || bad "выключенный ufw: $R"
+R=$(sshrun 'BUSY=45123')
+grep -q 'уже занят' <<< "$R" && grep -qx ИТОГ=СБОЙ <<< "$R" && same_as_before >/dev/null && ! grep -q restart "$KD/e/calls" \
+    && ok "порт занят чужой программой — SSH не тронут" || bad "занятый порт: $R"
+R=$(sshrun 'DEAD=1')
+grep -qx ИТОГ=СБОЙ <<< "$R" && same_as_before >/dev/null && [[ "$(cat "$KD/e/live")" == 2200 ]] && ! grep -q 45123 "$KD/e/ufw" \
+    && ok "sshd не поднялся — прежние файлы, порт и правила возвращены" || bad "откат: $R / $(same_as_before) / $(cat "$KD/e/live")"
+R=$(sshrun 'ssh_neutralize_conflicts() { sed -i "1i PermitRootLogin yes" "$D/d/00-hardening.conf"; }')
+grep -q 'харденинг перебит' <<< "$R" && grep -qx ИТОГ=СБОЙ <<< "$R" && same_as_before >/dev/null && ! grep -q restart "$KD/e/calls" \
+    && ok "харденинг перебит чужой настройкой — sshd не перезапускается" || bad "перебитый харденинг: $R"
+for x in 'AllowUsers root' 'DenyUsers dep*' 'AuthorizedKeysFile /etc/ssh/keys/%u'; do
+    R=$(sshrun 'echo "'"$x"'" >> "$D/d/60-x.conf"; tar -cf "$D/before.tar" -C "$D" main d')
+    grep -q "не сможет войти по ключу: ${x%% *}" <<< "$R" && grep -qx ИТОГ=СБОЙ <<< "$R" && same_as_before >/dev/null && ! grep -q restart "$KD/e/calls" \
+        && ok "вход запрещён чужой настройкой ($x) — SSH не тронут" || bad "$x: $R"
+done
+R=$(RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"; getent() { echo "deploy:x:1:1::/home/deploy:/bin/bash"; }; id() { echo "deploy sudo"; }
+    t() { local o="$1"; sshd() { printf "$o"; }; echo "[$(ssh_login_blocker deploy)]"; }
+    t "allowusers root\nallowusers deploy@198.51.100.*\nauthorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2\nauthenticationmethods any\n"
+    t "allowgroups sudo\nauthorizedkeysfile /home/%%u/.ssh/authorized_keys\n"; t "allowgroups wheel\n"; t "authenticationmethods publickey,password\n"; t "pubkeyauthentication no\n"' 2>&1)
+[[ "$R" == $'[]\n[]\n[AllowGroups wheel'*$'\n[AuthenticationMethods publickey,password]\n[PubkeyAuthentication no]' ]] \
+    && ok "разбор списков доступа sshd" || bad "ssh_login_blocker: $R"
+R=$(sshrun 'echo > "$D/home/.ssh/authorized_keys"')
+grep -q 'нет рабочего SSH-ключа' <<< "$R" && same_as_before >/dev/null && ok "authorized_keys из пустой строки ключом не считается" || bad "пустой authorized_keys: $R"
+
+R=$(RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"; ufw() { echo "Status: inactive"; }; ufw_active && echo ДА || echo НЕТ
+    ufw() { echo "Status: active"; }; ufw_active && echo ДА || echo НЕТ' 2>&1)
+[[ "$R" == $'НЕТ\nДА' ]] && ! grep -n "ufw status.*grep -q 'active'" lib/*.sh && ok "«inactive» не принимается за включённый фаервол" || bad "ufw_active: $R"
+
+port() { RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"; SSHD_MAIN=/dev/null; SSH_HARDEN_FILE=/dev/null; sshd_listens_on() { [[ "$1" == "'"${2:-}"'" ]]; }; NONINTERACTIVE=1; ADMIN_USER=a; CERT_MODE=panel; PANEL_SSH_PORT=""; SSH_PORT="'"$1"'"; ask_ssh_params >/dev/null; echo "$SSH_PORT $PANEL_SSH_PORT"' 2>&1; }
+R="$(port 2222) $(port 443) $(port 1080)"; read -r a b c d e f <<< "$R"
+if (( a >= 20000 && c >= 20000 && e >= 20000 )) && [[ "$b$d$f" == 222222 ]] && [[ "$(port 45123)" == "45123 45123" && "$(port 443 443)" == "443 443" ]]; then
+    ok "порты ноды под SSH не берутся (кроме уже работающего); порт панели не выводится из случайного"
+else bad "порт SSH: $R / $(port 45123) / $(port 443 443)"; fi
+
+R=$(RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"; h() { ssh_list_has "$@" && printf 1 || printf 0; }
+    A=203.0.113.7; h deny $A "*@$A" ops; h deny 198.51.100.1 "*@$A" ops; h deny "" "ops@$A" ops; h allow 198.51.100.1 "ops@$A" ops; h allow "" "ops@$A" ops; h allow $A "ops@203.0.113.0/24" ops; h allow $A "root ops@203.*" ops
+    echo; for p in 8443 8443/tcp 1000:2000/udp 1000:2000 99999 2000:1000/tcp x; do ufw_port_spec "$p" && printf 1 || printf 0; done
+    unset SSH_CONNECTION; ss() { echo "0 0 [::ffff:192.0.2.9]:22 [::ffff:203.0.113.7]:5555 users:((\"sshd\",pid=1,fd=4))"; }; echo; ssh_client_addr' 2>&1)
+[[ "$R" == $'1000111\n1110000\n203.0.113.7 192.0.2.9' ]] && ok "адреса в списках sshd, вид портов ufw, адрес клиента" || bad "списки и порты: $R"
+
+# comp_ufw: отказ одного правила виден; без порта SSH фаервол не включается
+ufwrun() { RH_LIB_ONLY=1 bash -c '
+    source "'"$ROOT"'/setup.sh"; SETUP_LOG=/dev/null; PANEL_IP=198.51.100.9; MONITOR_IP=198.51.100.9; SSH_PORT=45123; UFW_EXTRA_PORTS="8443/tcp плохо"
+    sed() { :; }; sshd() { :; }; current_sshd_ports() { :; }; torrent_rules_apply() { :; }; rkn_rules_reapply() { :; }; torrent_rules_count() { echo 6; }
+    S=inactive; ufw() { [[ "$*" == *"'"$1"'"* && "$*" != status ]] && return 1; case "$*" in "--force enable") S=active ;; status) echo "Status: $S" ;; esac; return 0; }
+    if comp_ufw; then echo ИТОГ=OK; else echo "ИТОГ=СБОЙ $S"; fi' 2>&1; }
+R=$(ufwrun 'allow плохо'); grep -q 'часть правил не принята: allow плохо' <<< "$R" && grep -qx 'ИТОГ=СБОЙ active' <<< "$R" && ok "непринятое правило ufw видно в итоге" || bad "comp_ufw, плохое правило: $R"
+R=$(ufwrun 'allow 45123'); grep -qx 'ИТОГ=СБОЙ inactive' <<< "$R" && ok "порт SSH не открылся — фаервол не включается" || bad "comp_ufw без порта SSH: $R"
+grep -qx ИТОГ=OK <<< "$(ufwrun 'нет-такого')" && ok "обычная настройка ufw проходит" || bad "comp_ufw: $(ufwrun 'нет-такого')"
+R=$(RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"; ufw() { printf "%s\n" "Added user rules" "ufw allow 80/tcp comment '"'HTTP'"'" "ufw allow 8443/tcp"; }; comp_ufw() { echo СБРОС; }; comp_ufw_menu <<< $'"'"'\nn'"'"'' 2>&1)
+grep -q 'ufw allow 8443/tcp' <<< "$R" && ! grep -q 'comment .HTTP' <<< "$R" && ! grep -q СБРОС <<< "$R" && ok "меню 5 не стирает чужие правила ufw без согласия" || bad "comp_ufw_menu: $R"
+
+# --------------------------------------------------------------------------
+head_ "38. Мелочи, найденные проверкой кода"
+# --------------------------------------------------------------------------
+ng() { RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"; nginx() { echo "nginx version: nginx/'"$1"' (Ubuntu)" >&2; }; STUB_NAMES=www.example.com; web_render_site' 2>&1; }
+if grep -q 'return 444;' <<< "$(ng 1.18.0)" && ! grep -q '^ *ssl_reject_handshake' <<< "$(ng 1.18.0)" && grep -q '^ *ssl_reject_handshake on;' <<< "$(ng 1.24.0)"; then
+    ok "nginx 1.18 (Ubuntu 22.04) получает конфиг без ssl_reject_handshake"
+else bad "конфиг сайта для nginx 1.18"; fi
+
+R=$(RH_LIB_ONLY=1 bash -c '
+    source "'"$ROOT"'/setup.sh"; T="'"$KD"'/cert"; mkdir -p "$T/r"; SETUP_LOG=/dev/null; NODE_PULL_TIMER="$T/timer"; CERT_HOOK="$T/hook"; LE_RENEWAL="$T/r"
+    touch "$T/timer" "$T/hook" "$T/r/$CERT_NAME.conf"; systemctl() { echo "systemctl $*" >&3; }; exec 3>&1
+    CERT_MODE=manual; comp_cert; ls "$T/r"; [[ -e "$T/hook" ]] || echo БЕЗ-КРЮЧКА
+    CERT_MODE=panel; comp_node_pull() { return 0; }; comp_cert; echo rc=$?' 2>&1)
+grep -q 'systemctl disable --now node-pull.timer' <<< "$R" && grep -q 'remnawave-node.conf.off' <<< "$R" && grep -q БЕЗ-КРЮЧКА <<< "$R" && grep -q rc=0 <<< "$R" \
+    && ok "свой сертификат выключает node-pull и продление Let's Encrypt" || bad "смена источника сертификата: $R"
+R=$(RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"; NODE_PULL_DIR="'"$KD"'/np"; mkdir -p "$NODE_PULL_DIR"; touch "$NODE_PULL_DIR/key"; PANEL_IP=198.51.100.9
+    for CERT_MODE in letsencrypt panel; do repair_build_plan; printf "%s\n" "${REPAIR_PLAN[@]}" | grep -c "^repair_node_pull" || true; done
+    PANEL_HOSTKEY="ssh-ed25519 AAAA x"; PANEL_SSH_PORT=22; node_pull_known_hosts; cat "$NODE_PULL_DIR/known_hosts"; PANEL_SSH_PORT=2200; node_pull_known_hosts; cat "$NODE_PULL_DIR/known_hosts"' 2>&1)
+[[ "$R" == $'0\n1\n198.51.100.9 ssh-ed25519 AAAA\n[198.51.100.9]:2200 ssh-ed25519 AAAA' ]] \
+    && ok "починка не включает node-pull без сертификата с панели; ключ панели на порту 22 записан без скобок" || bad "node-pull: $R"
+
+R=$(RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"; SERVER_LABEL="Tom'"'"'s \"node\""; validate_node_label; echo "$SERVER_LABEL"')
+[[ "$R" == "Toms node" ]] && ok "кавычки и апостроф из имени ноды убираются" || bad "имя ноды: $R"
+R=$(RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"; SETUP_LOG=/dev/null; SUDOERS_DIR="'"$KD"'/sudo"; mkdir -p "$SUDOERS_DIR"; for u in aaa zed; do echo "$u ALL=(ALL) NOPASSWD:ALL" > "$SUDOERS_DIR/90-$u"; done
+    id() { return 0; }; ADMIN_USER=zed; detect_existing_setup; echo "$ADMIN_USER"; ADMIN_USER=""; ADMIN_USER_DETECTED=""; detect_existing_setup; echo "$ADMIN_USER"' 2>/dev/null)
+[[ "$R" == $'zed\naaa' ]] && ok "учётка из сохранённых ответов не меняется на старую" || bad "учётка: $R"
+R=$(printf '0\n' | RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"; XRAY_FORK=n; xray_fork_running_version() { :; }; comp_node() { echo НОДА; }; comp_xray_fork_menu; echo "[$XRAY_FORK]"' 2>/dev/null)
+grep -qF '[n]' <<< "$R" && ! grep -q НОДА <<< "$R" && ok "отмена в меню ядра не меняет выбор" || bad "меню ядра: $R"
+R=$(RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"; ADMIN_USER=ops; comp_user() { ADMIN_PASS=S3cret; ADMIN_PASS_SOURCE=generated; }; comp_ssh() { echo SSH; }; comp_user_and_ssh' 2>&1)
+grep -q 'S3cret' <<< "$R" && grep -qx SSH <<< "$R" && ok "пароль, созданный из меню, показывается" || bad "пароль из меню: $R"
+# Анимация не держит замок и не переживает установщик
+if command -v flock >/dev/null 2>&1; then
+    RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"; RH_LOCK="'"$KD"'/lock"; rh_take_lock; RH_TTY=1; ui_spin_start x; echo "$RH_SPIN_PID" > "'"$KD"'/spin"; kill -9 $$' >/dev/null 2>&1 || true
+    if flock -n "$KD/lock" true; then L=1; else L=0; fi
+    sleep 1
+    # Z — уже завершился, но не убран init (в контейнере его может не быть)
+    [[ $L == 1 && "$(ps -o stat= -p "$(cat "$KD/spin")" 2>/dev/null)" =~ ^(Z.*)?$ ]] && ok "оборванный запуск не оставляет замок и анимацию" || bad "после обрыва остались замок или анимация"
+fi
+rm -rf "$KD"
 
 # --------------------------------------------------------------------------
 head_ "30. shellcheck (если установлен)"
