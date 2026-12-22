@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="385" viewBox="0 0 1120 385">
+<rect x="1" y="1" width="1118" height="383" rx="16" fill="#151b23" stroke="#30363d" stroke-width="2"/>
+<g font-family="ui-monospace, SFMono-Regular, Consolas, Menlo, monospace" font-size="16">
+<text x="34" y="48" fill="#9198a1">$ sudo bash setup.sh</text>
+<text x="34" y="86" fill="#79c0ff" font-weight="700">Check before you start</text>
+<text x="34" y="122" fill="#9198a1">node</text>
+<text x="260" y="122" fill="#e6edf3">Node 1, panel 203.0.113.10</text>
+<text x="34" y="149" fill="#9198a1">site</text>
+<text x="260" y="149" fill="#e6edf3">www.example.com</text>
+<text x="34" y="176" fill="#9198a1">certificate</text>
+<text x="260" y="176" fill="#e6edf3">Let's Encrypt</text>
+<text x="34" y="203" fill="#9198a1">SSH access</text>
+<text x="260" y="203" fill="#e6edf3">admin, port 41822, keys only; root and passwords closed</text>
+<text x="34" y="230" fill="#9198a1">open ports</text>
+<text x="260" y="230" fill="#e6edf3">41822, 80, 443; 2222 for the panel only</text>
+<text x="34" y="257" fill="#9198a1">extras</text>
+<text x="260" y="257" fill="#e6edf3">network filter</text>
+<text x="34" y="284" fill="#9198a1">notifications</text>
+<text x="260" y="284" fill="#e6edf3">Telegram</text>
+<text x="34" y="317" fill="#d29922">! existing ufw rules will be replaced; a reboot is needed at the end</text>
+<text x="34" y="351" fill="#e6edf3">Start the installation? [Y/n]:</text>
+</g>
+</svg>
