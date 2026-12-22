@@ -46,6 +46,19 @@ ufw_active() {
     return 1
 }
 
+# Порты, на которых SSH слушает прямо сейчас. Порт systemd засчитываем, только
+# если он из ssh.socket: systemd держит сокеты и других служб (cockpit, rpcbind).
+# С «public» — без адресов 127.* и ::1 (проброс X11 и тому подобное).
+sshd_ports() {
+    local sock
+    sock=$(systemctl show ssh.socket -p Listen 2>/dev/null | grep -oE '[0-9]+ \(Stream\)' | awk '{print $1}' | tr '\n' ' ' || true)
+    ss -H -ltnp 2>/dev/null | awk -v sock=" $sock" -v pub="${1:-}" '
+        { p = $4; sub(/.*:/, "", p); a = substr($4, 1, length($4) - length(p) - 1) }
+        pub == "public" && a ~ /^(127\.|\[::1\]|\[::ffff:127\.)/ { next }
+        /"sshd"/ || (/"systemd"/ && index(sock, " " p " ")) { print p }' | sort -un || true
+    return 0
+}
+
 # Умеет ли nginx обрывать TLS для чужих имён (ssl_reject_handshake — с 1.19.4;
 # в Ubuntu 22.04 — 1.18). Версию не узнать — считаем, что умеет.
 nginx_can_reject_handshake() {

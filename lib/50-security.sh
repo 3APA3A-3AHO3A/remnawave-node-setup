@@ -6,6 +6,16 @@
 # ##########################################################################
 #  КОМПОНЕНТЫ  (тяжёлый вывод уходит в $SETUP_LOG, на экране — только шаги)
 # ##########################################################################
+# Дописать ключ $2 в authorized_keys $1 отдельной строкой. Файл мог кончаться
+# без перевода строки — тогда ключ приклеился бы к предыдущему и не работал.
+key_append() {
+    touch "$1" || return 1
+    grep -qxF -- "$2" "$1" && return 0
+    if [[ -s "$1" && -n "$(tail -c1 "$1")" ]]; then echo >> "$1"; fi
+    printf '%s\n' "$2" >> "$1"
+    grep -qxF -- "$2" "$1"
+}
+
 comp_user() {
     if [[ -z "$SSH_PUBLIC_KEY" && -n "$NONINTERACTIVE" ]]; then
         echo "  [СБОЙ] SSH_PUBLIC_KEY не задан в конфиге"; return 1
@@ -52,8 +62,10 @@ comp_user() {
 
     local H; H=$(getent passwd "$ADMIN_USER" | cut -d: -f6)
     install -d -m 700 -o "$ADMIN_USER" -g "$ADMIN_USER" "$H/.ssh"
-    touch "$H/.ssh/authorized_keys"
-    grep -qxF "$SSH_PUBLIC_KEY" "$H/.ssh/authorized_keys" || echo "$SSH_PUBLIC_KEY" >> "$H/.ssh/authorized_keys"
+    if ! key_append "$H/.ssh/authorized_keys" "$SSH_PUBLIC_KEY"; then
+        echo "  [СБОЙ] ключ не записался в $H/.ssh/authorized_keys"
+        return 1
+    fi
     chmod 600 "$H/.ssh/authorized_keys"
     chown -R "$ADMIN_USER:$ADMIN_USER" "$H/.ssh"
     # Дополнительные ключи. Кривой пропускаем с предупреждением, а не роняем
@@ -65,18 +77,8 @@ comp_user() {
     return 0
 }
 
-# Порты, на которых СЕЙЧАС слушает именно sshd (а не кто попало).
-# ss -ltnp показывает процесс; при socket-активации слушателем выступает systemd,
-# поэтому его тоже засчитываем — иначе решим, что SSH мёртв, и зря откатимся.
-current_sshd_ports() {
-    ss -H -ltnp 2>/dev/null \
-        | grep -E 'users:\(\("(sshd|systemd)"' \
-        | awk '{print $4}' | sed 's/.*://' | sort -un
-    return 0
-}
-
 sshd_listens_on() {
-    grep -qx "$1" <<< "$(current_sshd_ports)"
+    grep -qx "$1" <<< "$(sshd_ports)"
 }
 
 ssh_daemon_active() {
@@ -163,9 +165,10 @@ ssh_main_port_fix() {
 
 # Кто, кроме sshd, уже слушает порт $1 (пусто — свободен или занят самим sshd)
 ssh_port_foreign() {
-    ss -H -ltnp 2>/dev/null | awk -v p="$1" '
+    # systemd здесь — чужой, если это не порт ssh.socket
+    ss -H -ltnp 2>/dev/null | awk -v p="$1" -v own="$(sshd_listens_on "$1" && echo 1)" '
         { n = split($4, a, ":") }
-        a[n] == p && $0 !~ /"(sshd|systemd)"/ { print ($6 == "" ? "неизвестный процесс" : $6); exit }'
+        a[n] == p && $0 !~ /"sshd"/ && !(own && /"systemd"/) { print ($6 == "" ? "неизвестный процесс" : $6); exit }'
     return 0
 }
 
@@ -214,9 +217,19 @@ ssh_rollback() {
     return 0
 }
 
+# Открыт ли порт $1 всем. Правило только для одного адреса не в счёт
 ufw_port_open() {
-    awk -v p="$1/tcp" -v b="$1" '($1 == p || $1 == b) && ($2 == "ALLOW" || $2 == "LIMIT") { f = 1 } END { exit !f }' \
+    [[ -n "$(ufw_port_rules "$1")" ]] && return 0
+    return 1
+}
+
+# Правила ufw, которые открывают TCP-порт $1 всем: «allow 22/tcp», «limit OpenSSH»
+ufw_port_rules() {
+    awk -v p="$1" '
+        $3 == "Anywhere" && ($2 == "ALLOW" || $2 == "LIMIT") &&
+        ($1 == p "/tcp" || $1 == p || ($1 == "OpenSSH" && p == 22)) { print tolower($2), $1 }' \
         <<< "$(LC_ALL=C ufw status 2>/dev/null || true)"
+    return 0
 }
 
 # Новый порт открываем в фаерволе ДО перезапуска sshd: наоборот — и сервер
@@ -335,7 +348,10 @@ comp_ssh() {
     SSH_HARDENED=""
     echo ">>> Харденинг SSH: порт $SSH_PORT, root закрыт..."
     local H; H=$(getent passwd "$ADMIN_USER" 2>/dev/null | cut -d: -f6)
-    if [[ -z "$H" ]] || ! ssh_login_key_present "$H/.ssh/authorized_keys"; then
+    # При полной установке нужен именно тот ключ, что дал человек: прежний в
+    # файле может быть чужим
+    if [[ -z "$H" ]] || ! ssh_login_key_present "$H/.ssh/authorized_keys" \
+       || { [[ -n "${RH_FULL_INSTALL:-}" && -n "${SSH_PUBLIC_KEY:-}" ]] && ! grep -qxF -- "$SSH_PUBLIC_KEY" "$H/.ssh/authorized_keys"; }; then
         echo "  [СБОЙ] У $ADMIN_USER нет рабочего SSH-ключа — харденинг отменён, иначе потеряете доступ."
         return 1
     fi
@@ -429,7 +445,7 @@ comp_ssh() {
     done
 
     # Демон не работает вообще — это авария, откатываемся немедленно
-    if ! ssh_daemon_active || [[ -z "$(current_sshd_ports)" ]]; then
+    if ! ssh_daemon_active || [[ -z "$(sshd_ports)" ]]; then
         echo "  [СБОЙ] sshd не поднялся после перезапуска (см. $SETUP_LOG)."
         ssh_rollback restart
         return 1
@@ -451,14 +467,16 @@ comp_ssh() {
 
     # При полной установке правила ufw пишутся заново следующим шагом; из меню
     # старый порт закрывает человек — после того как проверит вход на новом
-    local p
+    local p r rules
     if [[ -z "${RH_FULL_INSTALL:-}" ]] && ufw_active; then
         for p in $old_ports; do
             [[ "$p" == "$SSH_PORT" ]] && continue
-            ufw_port_open "$p" || continue
+            rules=$(ufw_port_rules "$p")
+            [[ -n "$rules" ]] || continue
             echo "  Прежний порт $p в ufw пока открыт. Не закрывая это окно, проверьте вход:"
             echo "      ssh -p $SSH_PORT $ADMIN_USER@${SERVER_IP:-IP_СЕРВЕРА}"
-            echo "  Вошли — закройте старый: sudo ufw delete allow $p/tcp"
+            echo "  Вошли — закройте старый:"
+            while IFS= read -r r; do echo "      sudo ufw delete $r"; done <<< "$rules"
         done
     fi
     return 0
@@ -490,7 +508,7 @@ comp_ufw() {
     local ssh_ports p
     ssh_ports="$SSH_PORT"                                       # куда переезжаем
     for p in $(sshd -T 2>/dev/null | awk '/^port /{print $2}'); do ssh_ports+=" $p"; done
-    for p in $(current_sshd_ports); do ssh_ports+=" $p"; done   # где sshd сидит прямо сейчас
+    for p in $(sshd_ports public); do ssh_ports+=" $p"; done   # где sshd сидит прямо сейчас
     ssh_ports=$(printf '%s\n' $ssh_ports | sort -un)
     UFW_SSH_PORTS=""
     for p in $ssh_ports; do UFW_SSH_PORTS+="${UFW_SSH_PORTS:+, }$p/tcp"; done
@@ -632,7 +650,7 @@ add_keys_to_user() {
         k=$(echo "$k" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
         [[ -z "$k" || "$k" == \#* ]] && continue
         if ssh_key_line_valid "$k"; then
-            grep -qxF "$k" "$H/.ssh/authorized_keys" || echo "$k" >> "$H/.ssh/authorized_keys"
+            key_append "$H/.ssh/authorized_keys" "$k" || echo "  [!] Ключ не записался: ${k:0:40}..."
         else
             echo "  [!] Строка не похожа на SSH-ключ, пропущена: ${k:0:40}..."
         fi
