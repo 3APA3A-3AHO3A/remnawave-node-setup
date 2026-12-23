@@ -86,7 +86,7 @@ PSIPHON_URL="https://raw.githubusercontent.com/Chara-Freedom/vps-psiphon/main/ps
 # 2 -> 30, там же выбор: официальный Xray-core или форк), а не то, что
 # случается само при передеплое.
 XRAY_FORK_REPO="${XRAY_FORK_REPO:-Medium1992/Xray-core-fork}"
-XRAY_FORK_TAG="${XRAY_FORK_TAG:-v26.11.9-h2Flow-12}"
+XRAY_FORK_TAG="${XRAY_FORK_TAG:-v26.12.22-h2Flow}"
 XRAY_FORK_BIN="/opt/remnanode/xray"
 # Geo-базы для Xray внутри ноды (Loyalsoldier): каталог подключается в
 # контейнер целиком, обновляет базы само ядро (блок geodata в профиле панели)
@@ -5795,17 +5795,16 @@ egress_outbounds_json() {
     local items=() addr
     if ip link show warp >/dev/null 2>&1; then
         items+=('{ "tag": "warp-native", "protocol": "freedom",
-    "settings": { "domainStrategy": "ForceIPv4" },
-    "streamSettings": { "sockopt": { "interface": "warp", "mark": 51888, "tcpFastOpen": true } } }')
+    "streamSettings": { "sockopt": { "interface": "warp", "mark": 51888, "tcpFastOpen": true, "domainStrategy": "ForceIPv4" } } }')
     fi
     if ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -qx "127.0.0.1:$WARP_PORT"; then
         items+=('{ "tag": "warp-socks", "protocol": "socks",
-    "settings": { "servers": [ { "address": "127.0.0.1", "port": '"$WARP_PORT"' } ] } }')
+    "settings": { "address": "127.0.0.1", "port": '"$WARP_PORT"' } }')
     fi
     if systemctl is-active --quiet vps-psiphon 2>/dev/null; then
         addr=$(psiphon_socks_addr)
         items+=('{ "tag": "psiphon", "protocol": "socks",
-    "settings": { "servers": [ { "address": "'"$addr"'", "port": '"$PSIPHON_PORT"' } ] } }')
+    "settings": { "address": "'"$addr"'", "port": '"$PSIPHON_PORT"' } }')
     fi
     [[ ${#items[@]} -eq 0 ]] && return 0
     local i
