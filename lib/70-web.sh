@@ -112,10 +112,10 @@ web_placeholder() {
     return 0
 }
 
-# Лимиты nginx в nginx.conf. Пакетный конфиг Ubuntu даёт worker_connections 768:
+# Лимиты и видимость nginx в nginx.conf. Пакетный конфиг Ubuntu даёт worker_connections 768:
 # под нагрузкой этого мало, и nginx начинает отбрасывать соединения. Правка идемпотентна; копия nginx.conf — в $1 (для отката).
 nginx_tune_limits() {
-    local conf=/etc/nginx/nginx.conf
+    local conf="${NGINX_CONF:-/etc/nginx/nginx.conf}"
     [[ -f "$conf" ]] || return 0
     cp -a "$conf" "$1"
     sed -i -E 's/^([[:space:]]*worker_connections)[[:space:]]+[0-9]+;/\1 4096;/' "$conf"
@@ -124,6 +124,12 @@ nginx_tune_limits() {
     else
         sed -i '/^worker_processes/a worker_rlimit_nofile 16384;' "$conf"
     fi
+    # Пакетный конфиг показывает версию nginx на порту 80 и разрешает TLS 1.0/1.1.
+    # Вторая такая строка на уровне http — ошибка nginx, поэтому свою не дублируем
+    if ! grep -rqsE '^[[:space:]]*server_tokens' "$conf" "${conf%/*}/conf.d"; then
+        sed -i -E 's/^([[:space:]]*)#[[:space:]]*(server_tokens off;)/\1\2/' "$conf"
+    fi
+    sed -i -E '/^[[:space:]]*ssl_protocols.*TLSv1\.[23]/s/ TLSv1(\.1)?( |;)/\2/g;/^[[:space:]]*ssl_protocols.*TLSv1\.[23]/s/ TLSv1(\.1)?( |;)/\2/g' "$conf"
 }
 
 # Пишет конфиг сайта, публикует, проверяет nginx -t; при провале — откат.

@@ -123,7 +123,9 @@ comp_psiphon() {
         # с выхода, где Google ставит капчу (без него такой выход держится часами).
         # До vps-psiphon 1.5 флаг назывался --impersonate; теперь старое имя —
         # отказ с выходом 1, и раньше «|| true» это скрывал: Psiphon не ставился.
-        local f rc=0 args=(--no-http --bulk-test-mb 0 --impersonate-gemini)
+        # --socks: с vps-psiphon 2.0 без него ставится tun-интерфейс, SOCKS5 нет вовсе,
+        # а --no-http без --socks — отказ с выходом 1.
+        local f rc=0 args=(--socks --no-http --bulk-test-mb 0 --impersonate-gemini)
         [[ -n "$region" ]] && args+=(--region "$region")
         f=$(mktemp)
         if ! curl -fsSL --max-time 60 "$PSIPHON_URL" -o "$f" || ! bash -n "$f"; then

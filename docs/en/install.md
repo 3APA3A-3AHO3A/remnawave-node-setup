@@ -72,4 +72,6 @@ sudo bash setup.sh /root/node.conf
 
 The script asks for anything missing before it starts. The server reboots by itself at the end; `AUTO_REBOOT="n"` turns that off. Every line is described in [Settings](configuration.md).
 
+This needs no terminal: you can start it from cron, with `ssh server '...'` or in the background. The install still runs in tmux: the output and the exit code go back to the caller, and you can watch it with `sudo tmux attach -t node-setup`. Without a terminal the script cannot ask, so fill in the whole file. If the connection drops, the install still finishes. With `AUTO_REBOOT="n"` its report stays in a tmux window for a day (`sudo tmux ls` shows the name); otherwise the server reboots and the window is gone. To run without tmux, set `RH_NO_TMUX=1`.
+
 The answers file holds secrets: do not keep it in a repository.
