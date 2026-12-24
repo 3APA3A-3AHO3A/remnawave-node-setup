@@ -5065,10 +5065,24 @@ fail(){
     exit 1
 }
 
+# Удачный забор вручную снимает со службы отметку о прошлой неудаче таймера,
+# иначе systemctl --failed показывал бы её до следующего запуска
+good(){ [ \$IN_JOURNAL = 1 ] || systemctl reset-failed node-pull.service 2>/dev/null; return 0; }
+
 T=\$(mktemp -d); trap 'rm -rf "\$T"' EXIT
 ssh -p \$PORT -i \$C/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \\
     -o UserKnownHostsFile=\$C/known_hosts -o ConnectTimeout=15 -o LogLevel=ERROR \\
-    $NODE_PULL_USER@\$PANEL > \$T/b.tgz 2>\$T/err || fail "панель не отдала набор (\$(head -c 200 \$T/err))"
+    $NODE_PULL_USER@\$PANEL > \$T/b.tgz 2>\$T/err || {
+    # Новая нода: таймер сработал раньше, чем на панель добавили строку ключа.
+    # Это оставшийся шаг, а не сбой службы. Запуск вручную отвечает ошибкой
+    # Скобка — отказ самого ssh; без неё так пишет и cat на панели про права набора
+    if [ \$IN_JOURNAL = 1 ] && grep -q 'Permission denied (' \$T/err \\
+        && openssl x509 -in \$SSL/fullchain.pem -noout -subject 2>/dev/null | grep -q placeholder.invalid; then
+        log "жду: на панели ещё нет строки ключа этой ноды. Добавьте её, потом здесь: sudo node-pull"
+        exit 0
+    fi
+    fail "панель не отдала набор (\$(head -c 200 \$T/err))"
+}
 mkdir \$T/x && tar -xzf \$T/b.tgz -C \$T/x 2>/dev/null || fail "набор повреждён"
 
 # Проверки до установки: сертификат действует ещё сутки и подходит к ключу, сайт на месте
@@ -5082,7 +5096,7 @@ changed=""
 mkdir -p \$T/old
 cmp -s \$T/x/ssl/fullchain.pem \$SSL/fullchain.pem && cmp -s \$T/x/ssl/privkey.pem \$SSL/privkey.pem || changed="\$changed сертификат"
 diff -rq \$T/x/site \$WWW >/dev/null 2>&1 || changed="\$changed сайт"
-[ -z "\$changed" ] && { log "без изменений"; exit 0; }
+[ -z "\$changed" ] && { log "без изменений"; good; exit 0; }
 
 # Ставим, держа прежнее для отката
 if [ -f \$SSL/fullchain.pem ]; then cp -p \$SSL/fullchain.pem \$SSL/privkey.pem \$T/old/ || fail "не сохранить прежний сертификат"; fi
@@ -5103,6 +5117,7 @@ fi
 if nginx -t >/dev/null 2>&1 && systemctl reload nginx; then
     log "обновлено:\$changed (сертификат до \$(openssl x509 -in \$SSL/fullchain.pem -noout -enddate | cut -d= -f2))"
     rm -f \$STATE/notified
+    good
 else
     [ -f \$T/old/fullchain.pem ] && cp -p \$T/old/fullchain.pem \$T/old/privkey.pem \$SSL/
     [ -d \$T/old/www ] && { rm -rf \$WWW; mv \$T/old/www \$WWW; }

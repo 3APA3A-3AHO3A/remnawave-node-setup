@@ -39,6 +39,10 @@ See `sudo docker logs --tail 50 remnanode`. Common causes:
 
 Then menu item 2 → 4. More: [Site and certificate](certificate.md).
 
+## node-pull says «жду: на панели ещё нет строки ключа» (waiting: the panel has no key line yet)
+
+This is normal on a new node: the timer ran before the key line was added on the panel. The report or menu item 2 → 22 shows the line. After adding it, run `sudo node-pull` on the node.
+
 ## node-pull says «панель не отдала набор» (the panel did not serve the bundle)
 
 The panel has no key line for this node, or the node's IP or the panel's SSH key has changed. Menu item 2 → 22 shows the line.
