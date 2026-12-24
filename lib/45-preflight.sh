@@ -290,10 +290,11 @@ rh_session_detached() {
     [[ -w "$RH_RUN_ROOT" ]] || return 0     # не root: дальше скрипт сам это скажет
     rh_need_tmux || return 0
     rh_self_file || return 0
-    local d name="$RH_SESSION" waiter code keep=1
+    local d name="$RH_SESSION" last="" pid code keep=1
     # Остатки запусков, которые закрыли посреди работы: в выводе бывает пароль
     for d in "$RH_RUN_ROOT"/node-setup.*/; do
-        [[ -s "$d/pid" ]] && ! kill -0 "$(cat "$d/pid")" 2>/dev/null && rm -rf "$d"
+        pid=$(cat "$d/pid" 2>/dev/null || true)
+        [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null && rm -rf "$d"
     done
     d=$(mktemp -d "$RH_RUN_ROOT/node-setup.XXXXXX") || return 0
     echo $$ > "$d/pid"
@@ -308,7 +309,7 @@ rh_session_detached() {
         printf 'D=%q; CALLER=%q; KEEP=%q\n' "$d" "$$" "$keep"
         cat <<'RUN'
 main() {
-    echo $$ > "$D/pid"
+    echo $$ > "$D/pid.new"; mv "$D/pid.new" "$D/pid"
     tail -n +1 -s 0.3 -f "$D/out" &
     bash "$D/start" >> "$D/out" 2>&1 </dev/null
     echo $? > "$D/code.new"; mv "$D/code.new" "$D/code"
@@ -341,10 +342,17 @@ RUN
     RH_SESSION="$name" rh_tmux_session_opts
     ui_info "установка идёт в tmux и переживёт обрыв связи; смотреть: sudo tmux attach -t $name"
 
-    ( while [[ ! -e "$d/code" ]] && tmux has-session -t "=$name" 2>/dev/null; do sleep 0.3; done ) >/dev/null 2>&1 &
-    waiter=$!
-    # Читать вывод больше некому (связь оборвалась) — выходим, установка идёт
-    tail -n +1 -s 0.3 -f --pid="$waiter" "$d/out" || exit 1
+    # Место в файле помнит дескриптор, каждый cat продолжает с него. Последний —
+    # уже после конца установки, поэтому хвост не теряется и у медленного
+    # читателя (tail -f --pid его терял).
+    exec 8<"$d/out"
+    while [[ -z "$last" ]]; do
+        if [[ -e "$d/code" ]] || ! tmux has-session -t "=$name" 2>/dev/null; then last=1; fi
+        # Читать вывод больше некому (связь оборвалась) — выходим, установка идёт
+        cat <&8 || exit 1
+        [[ -n "$last" ]] || sleep 0.3
+    done
+    exec 8<&-
     if [[ ! -e "$d/code" ]]; then
         rm -rf "$d"
         ui_err "сессия tmux закрылась до конца установки"
