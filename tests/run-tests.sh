@@ -489,6 +489,46 @@ if grep -q 'placeholder.invalid && exit 1' "$NPD/np" 2>/dev/null; then
 else
     bad "node-pull пришлёт ложную тревогу на новой ноде до добавления строки на панели"
 fi
+# Новая нода: таймер раньше строки на панели — ожидание, а не сбой службы.
+# Скрипт исполняем с подставными ssh, logger и systemctl
+npx() {   # npx <journal|hand> <CN сертификата> <ответ ssh>
+    local D="$NPD/run"
+    rm -rf "$D"; mkdir -p "$D/bin" "$D/ssl" "$D/www"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -subj "/CN=$2" \
+        -keyout "$D/ssl/privkey.pem" -out "$D/ssl/fullchain.pem" 2>/dev/null
+    echo page > "$D/www/index.html"
+    mkdir -p "$D/set/ssl" "$D/set/site"
+    cp "$D"/ssl/* "$D/set/ssl/"; cp "$D/www/index.html" "$D/set/site/"
+    tar -czf "$D/set.tgz" -C "$D/set" ssl site
+    printf '#!/bin/bash\n[ "%s" = bundle ] && exec cat %s\necho "%s" >&2; exit 255\n' "$3" "$D/set.tgz" "$3" > "$D/bin/ssh"
+    printf '#!/bin/bash\nshift 2; echo "$*" >> %s\n' "$D/log" > "$D/bin/logger"
+    printf '#!/bin/bash\necho "$*" >> %s\n' "$D/ctl" > "$D/bin/systemctl"
+    chmod +x "$D"/bin/*; : > "$D/ctl"; : > "$D/log"
+    sed -e "s#^SSL=.*#SSL=$D/ssl#; s#^WWW=.*#WWW=$D/www#; s#^STATE=[^;]*#STATE=$D/state#; s#/run/node-pull.lock#$D/lock#" \
+        "$NPD/np" > "$D/np"
+    NPX_RC=0
+    if [[ "$1" == journal ]]; then
+        : > "$D/out"
+        JOURNAL_STREAM=$(stat -Lc '%d:%i' "$D/out") PATH="$D/bin:$PATH" bash "$D/np" >> "$D/out" 2>&1 || NPX_RC=$?
+    else
+        env -u JOURNAL_STREAM PATH="$D/bin:$PATH" bash "$D/np" > "$D/out" 2>&1 || NPX_RC=$?
+    fi
+}
+DENIED="node-pull@203.0.113.1: Permission denied (publickey)."
+npx journal placeholder.invalid "$DENIED"
+[[ $NPX_RC == 0 ]] && grep -q '^жду: на панели' "$NPD/run/log" && ! grep -q 'ОШИБКА' "$NPD/run/log" \
+    && ok "node-pull по таймеру до строки на панели: ждёт, служба не падает" || bad "node-pull на новой ноде роняет службу (код $NPX_RC)"
+npx hand placeholder.invalid "$DENIED"
+[[ $NPX_RC == 1 ]] && grep -q 'ОШИБКА' "$NPD/run/out" \
+    && ok "node-pull вручную без строки на панели отвечает ошибкой" || bad "node-pull вручную скрыл отказ панели (код $NPX_RC)"
+npx journal placeholder.invalid "ssh: connect to host: Connection timed out"; NPX_A=$NPX_RC
+npx journal node.example.com "$DENIED"; NPX_B=$NPX_RC
+npx journal placeholder.invalid "/bin/cat: /var/lib/node-pull/bundle.tar.gz: Permission denied"
+[[ $NPX_A == 1 && $NPX_B == 1 && $NPX_RC == 1 ]] \
+    && ok "node-pull: нет связи с панелью, отказ на рабочей ноде или нечитаемый набор — по-прежнему сбой" || bad "node-pull скрывает настоящий сбой ($NPX_A/$NPX_B/$NPX_RC)"
+npx hand node.example.com bundle
+[[ $NPX_RC == 0 ]] && grep -q 'reset-failed node-pull.service' "$NPD/run/ctl" \
+    && ok "удачный node-pull вручную снимает отметку failed со службы" || bad "после удачного node-pull служба осталась failed (код $NPX_RC)"
 # Диагностика: одинаковый совет показывается один раз
 FIXN=$(RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"; rhc_fixes=(); rhc_fix "a b"; rhc_fix "c"; rhc_fix "a b"; echo ${#rhc_fixes[@]}')
 [[ "$FIXN" == "2" ]] && ok "повторяющиеся советы «Что чинить» не дублируются" || bad "советы дублируются: $FIXN"
