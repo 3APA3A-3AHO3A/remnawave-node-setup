@@ -15,6 +15,7 @@
 
 RH_SESSION="node-setup"
 RH_LOCK="/run/remnawave-node-setup.lock"
+RH_RUN_ROOT="/run"      # здесь временная папка запуска без терминала
 
 
 # Ждём чужой apt. Молча ждать нельзя: человек должен понимать, почему пауза.
@@ -144,12 +145,84 @@ rh_in_multiplexer() {
 # тот же терминал, просто пережимающий обрыв связи.
 rh_session_guard() {
     [[ -n "${RH_LIB_ONLY:-}" || -n "${RH_NO_TMUX:-}" ]] && return 0
-    [[ -t 0 && -t 1 ]] || return 0
     rh_in_multiplexer && return 0
-    # На «тупом» терминале tmux не запустится, а exec уже заменил бы процесс —
-    # и установка не началась бы вовсе. Лучше без tmux, чем никак.
-    [[ -n "${TERM:-}" && "${TERM:-}" != "dumb" ]] || return 0
+    unset TMUX_PANE     # без TMUX это остаток чужого окна, tmux открыл бы своё там
+    # Спросить некого. Если вопросов и не будет, сессию открываем
+    # отсоединённую, а сами ждём её конца.
+    if [[ ! -t 0 ]]; then
+        rh_unattended "$@" || return 0
+        rh_session_detached "$@"
+        return 0
+    fi
+    # Ввод есть, а показать tmux негде: вывод идёт в файл или терминал «тупой».
+    # Вопросы ещё возможны, поэтому остаёмся здесь.
+    if [[ ! -t 1 || -z "${TERM:-}" || "${TERM:-}" == "dumb" ]]; then
+        rh_unattended "$@" && ui_info "терминал не подходит для tmux; чтобы установка пережила обрыв связи, добавьте к команде </dev/null" >&2
+        return 0
+    fi
 
+    rh_need_tmux || return 0
+    rh_self_file || return 0
+
+    local cmd d
+    cmd=$(rh_self_cmd "$@")
+    if d=$(mktemp -d "$RH_RUN_ROOT/node-setup.XXXXXX" 2>/dev/null); then
+        echo $$ > "$d/pid"
+        rh_env_launcher "$d" "rm -rf $d" "$@"
+        cmd="bash $d/start"
+    fi
+    # После выхода скрипта окно не закрываем: иначе итоговый отчёт с паролем
+    # учётки мелькнёт и исчезнет вместе с сессией.
+    cmd+='; printf "\n  Готово. Enter — закрыть окно. "; read -r _'
+
+    ui_title "Работаю внутри tmux" "если ssh оборвётся: sudo tmux attach -t $RH_SESSION"
+    rh_tmux_hint
+    printf '\n  %sEnter — начать.%s ' "$C_B" "$C_R"
+    read -r _ || true
+
+    # Сессия уже идёт (второй запуск или возврат после обрыва) — подключаемся.
+    if tmux has-session -t "=$RH_SESSION" 2>/dev/null; then
+        [[ -z "$d" ]] || rm -rf "$d"
+        rh_tmux_session_opts
+        exec tmux -u attach-session -t "=$RH_SESSION:"
+    fi
+    if ! rh_tmux_open "$RH_SESSION" "$cmd"; then
+        [[ -z "$d" ]] || rm -rf "$d"
+        ui_warn "не смог открыть сессию tmux — работаю без неё"
+        ui_info "не закрывайте окно до конца установки"
+        return 0
+    fi
+    rh_tmux_session_opts
+    exec tmux -u attach-session -t "=$RH_SESSION:"
+}
+
+# Открыть сессию $1 с командой $2, не подключаясь к ней.
+# Длину истории tmux берёт при создании окна, а не потом. Поэтому сессия
+# создаётся с окном-заглушкой, настраивается, и только затем открывается
+# окно с установщиком, а заглушка закрывается. Всё одной командой tmux.
+# Глобальные настройки (/etc/tmux.conf, -g) не трогаем — только эту сессию.
+# Внутри цепочки цель не указываем: текущая сессия — только что созданная.
+# Сервер tmux хранит окружение, с которым запущен, и отдаёт его следующим
+# сессиям. Поэтому даём ему только необходимое, без ответов и секретов.
+rh_tmux_open() {
+    env -i PATH="$PATH" HOME="${HOME:-/root}" SHELL=/bin/bash TERM="${TERM:-dumb}" LANG="${LANG:-C.UTF-8}" \
+        ${LC_ALL:+LC_ALL="$LC_ALL"} ${TMUX_TMPDIR:+TMUX_TMPDIR="$TMUX_TMPDIR"} \
+        tmux -u new-session -d -s "$1" -n wait 'sleep 60' \; \
+        set-option history-limit 50000 \; \
+        new-window -n setup "$2" \; \
+        kill-window -t wait 2>/dev/null
+}
+
+# Запуск без вопросов: файл ответов, починка или NONINTERACTIVE из окружения.
+# Меню без терминала в tmux не уводим: его ответы идут через stdin.
+rh_unattended() {
+    [[ "${1:-}" == "--repair" || -n "${NONINTERACTIVE:-}" ]] && return 0
+    # /dev/stdin и <(...) другому процессу не передать
+    [[ -f "${1:-}" && ! "$1" =~ ^/(dev|proc)/ ]] && return 0
+    return 1
+}
+
+rh_need_tmux() {
     if ! command -v tmux >/dev/null 2>&1; then
         # Короткий таймаут: ждать десять минут ради tmux бессмысленно,
         # без него установка тоже пройдёт — просто менее живучей.
@@ -162,9 +235,13 @@ rh_session_guard() {
     if ! command -v tmux >/dev/null 2>&1; then
         ui_warn "tmux поставить не удалось — установка не переживёт обрыв ssh"
         ui_info "не закрывайте окно до конца установки"
-        return 0
+        return 1
     fi
+    return 0
+}
 
+# Путь к установщику — в RH_SELF
+rh_self_file() {
     # bash <(curl ...) — «файл» здесь временный канал /dev/fd/NN. Сервер tmux
     # его не унаследует, и установка внутри tmux не стартовала вовсе (проверено
     # на сервере). Поэтому в таком случае сохраняем установщик в файл.
@@ -175,43 +252,107 @@ rh_session_guard() {
             rm -f "$self"
             ui_warn "не смог сохранить установщик в файл — работаю без tmux"
             ui_info "не закрывайте окно до конца установки"
-            return 0
+            return 1
         fi
         chmod 700 "$self"
     fi
+    RH_SELF="$self"
+    return 0
+}
 
-    local cmd a
-    cmd="bash $(printf '%q' "$self")"
-    for a in "$@"; do cmd+=" $(printf '%q' "$a")"; done
-    # После выхода скрипта окно не закрываем: иначе итоговый отчёт с паролем
-    # учётки мелькнёт и исчезнет вместе с сессией.
-    cmd+='; printf "\n  Готово. Enter — закрыть окно. "; read -r _'
+rh_self_cmd() {
+    printf 'bash %q' "$RH_SELF"
+    [[ $# -eq 0 ]] || printf ' %q' "$@"
+}
 
-    ui_title "Работаю внутри tmux" "если ssh оборвётся: sudo tmux attach -t $RH_SESSION"
-    rh_tmux_hint
-    printf '\n  %sEnter — начать.%s ' "$C_B" "$C_R"
-    read -r _ || true
+# $1/start — запуск установщика с нашим окружением: сервер tmux живёт со своим,
+# в нём может не быть наших переменных и могут быть чужие. $2 — чем убрать за
+# собой файл окружения, дальше параметры установщика. Имена переменных в файле
+# любые, поэтому свои — с приставкой, а пути вписаны прямо в текст.
+rh_env_launcher() {
+    local d="$1" clean="$2"; shift 2
+    ( umask 077; export -p > "$d/env" )
+    {
+        printf 'start() {\n'
+        printf '    local __rh_v; for __rh_v in $(compgen -e); do unset "$__rh_v"; done 2>/dev/null\n'
+        printf '    source %q 2>/dev/null; %s\n' "$d/env" "$clean"
+        printf '    export TERM="$__rh_term" TMUX="$__rh_tmux" TMUX_PANE="$__rh_pane"\n'
+        printf '    exec %s\n}\n' "$(rh_self_cmd "$@")"
+        printf '__rh_term="$TERM" __rh_tmux="$TMUX" __rh_pane="$TMUX_PANE"\nstart\n'
+    } > "$d/start"
+}
 
-    # Сессия уже идёт (второй запуск или возврат после обрыва) — подключаемся.
-    if tmux has-session -t "=$RH_SESSION" 2>/dev/null; then
-        rh_tmux_session_opts
-        exec tmux -u attach-session -t "=$RH_SESSION:"
+# Установка без терминала (cron, ssh без -t, агент, nohup). Идёт в
+# отсоединённой сессии, а этот процесс повторяет её вывод и возвращает её код.
+# Вызвавшему всё видно как раньше, но обрыв связи установку не прерывает.
+# Возврат 0 — сессии нет, работаем дальше здесь; иначе функция не вернётся.
+rh_session_detached() {
+    [[ -w "$RH_RUN_ROOT" ]] || return 0     # не root: дальше скрипт сам это скажет
+    rh_need_tmux || return 0
+    rh_self_file || return 0
+    local d name="$RH_SESSION" waiter code keep=1
+    # Остатки запусков, которые закрыли посреди работы: в выводе бывает пароль
+    for d in "$RH_RUN_ROOT"/node-setup.*/; do
+        [[ -s "$d/pid" ]] && ! kill -0 "$(cat "$d/pid")" 2>/dev/null && rm -rf "$d"
+    done
+    d=$(mktemp -d "$RH_RUN_ROOT/node-setup.XXXXXX") || return 0
+    echo $$ > "$d/pid"
+    [[ "${1:-}" == "--repair" ]] && keep=""     # у починки отчёта с паролем нет
+
+    # stdin пустой: спрашивать некого, вопрос повесил бы установку навсегда.
+    # Вывод сразу в файл, а не через канал: иначе конца ждали бы и служб,
+    # которые чужой установщик оставил в фоне.
+    rh_env_launcher "$d" "rm -f $d/env" "$@"
+    : > "$d/out"
+    {
+        printf 'D=%q; CALLER=%q; KEEP=%q\n' "$d" "$$" "$keep"
+        cat <<'RUN'
+main() {
+    echo $$ > "$D/pid"
+    tail -n +1 -s 0.3 -f "$D/out" &
+    bash "$D/start" >> "$D/out" 2>&1 </dev/null
+    echo $? > "$D/code.new"; mv "$D/code.new" "$D/code"
+    sleep 1; kill %1
+    # Ждём, пока вызвавший дочитает вывод; если его уже нет — не ждём
+    while [[ ! -e "$D/seen" ]] && kill -0 "$CALLER"; do sleep 0.3; done
+    local seen=""; [[ -e "$D/seen" ]] && seen=1
+    rm -rf "$D"
+    [[ -n "$seen" && -z "$KEEP" ]] && exit 0
+    # Окно с отчётом держим сутки: пароля учётки больше нигде нет, а «вывод
+    # отправлен» ещё не значит «дошёл». Имя освобождаем для новых запусков.
+    [[ -n "$seen" ]] && tmux rename-session "node-setup-done-$$"
+    printf '\n  Готово. Enter — закрыть окно. '; read -r -t 86400 _
+    exit 0
+} 2>/dev/null
+trap : INT      # Ctrl+C останавливает установщик, а не это окно
+main
+RUN
+    } > "$d/run"
+    # Имя занято: идёт другая установка (тогда остановит замок) или осталось
+    # окно с отчётом прошлой. Чужую сессию не трогаем.
+    if ! rh_tmux_open "$name" "bash $d/run"; then
+        name="$RH_SESSION-$$"
+        if ! rh_tmux_open "$name" "bash $d/run"; then
+            rm -rf "$d"
+            ui_warn "не смог открыть сессию tmux — работаю без неё"
+            return 0
+        fi
     fi
-    # Длину истории tmux берёт при создании окна, а не потом. Поэтому сессия
-    # создаётся с окном-заглушкой, настраивается, и только затем открывается
-    # окно с установщиком, а заглушка закрывается. Всё одной командой tmux.
-    # Глобальные настройки (/etc/tmux.conf, -g) не трогаем — только эту сессию.
-    # Внутри цепочки цель не указываем: текущая сессия — только что созданная.
-    if ! tmux -u new-session -d -s "$RH_SESSION" -n wait 'sleep 60' \; \
-            set-option history-limit 50000 \; \
-            new-window -n setup "$cmd" \; \
-            kill-window -t wait 2>/dev/null; then
-        ui_warn "не смог открыть сессию tmux — работаю без неё"
-        ui_info "не закрывайте окно до конца установки"
-        return 0
+    RH_SESSION="$name" rh_tmux_session_opts
+    ui_info "установка идёт в tmux и переживёт обрыв связи; смотреть: sudo tmux attach -t $name"
+
+    ( while [[ ! -e "$d/code" ]] && tmux has-session -t "=$name" 2>/dev/null; do sleep 0.3; done ) >/dev/null 2>&1 &
+    waiter=$!
+    # Читать вывод больше некому (связь оборвалась) — выходим, установка идёт
+    tail -n +1 -s 0.3 -f --pid="$waiter" "$d/out" || exit 1
+    if [[ ! -e "$d/code" ]]; then
+        rm -rf "$d"
+        ui_err "сессия tmux закрылась до конца установки"
+        exit 1
     fi
-    rh_tmux_session_opts
-    exec tmux -u attach-session -t "=$RH_SESSION:"
+    code=$(cat "$d/code")
+    : > "$d/seen"
+    exit "$code"
 }
 
 # Мышь и подсказка внизу экрана — только для нашей сессии.

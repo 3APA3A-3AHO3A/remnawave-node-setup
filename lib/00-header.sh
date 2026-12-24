@@ -199,6 +199,11 @@ if [[ -z "${RH_LIB_ONLY:-}" && "$EUID" -ne 0 ]]; then
     exit 1
 fi
 
+# Установщик могли запустить из оболочки с umask 077. Тогда ключи репозиториев
+# создаются с правами 600, apt (пользователь _apt) их не читает, и пакеты не ставятся.
+# Файлы с секретами получают 600 отдельно, явным chmod.
+umask 022
+
 export DEBIAN_FRONTEND=noninteractive
 # Без UTF-8 локали bash считает длину строк в байтах — колонки отчёта разъезжаются
 if locale -a 2>/dev/null | grep -qix 'C\.UTF-*8'; then export LC_ALL=C.UTF-8; fi

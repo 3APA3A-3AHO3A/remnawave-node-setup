@@ -1008,8 +1008,8 @@ else bad "скрипт начинает установку без сети"; fi
 head_ "27. Живучесть при обрыве ssh"
 # --------------------------------------------------------------------------
 # Установка идёт минуты, ssh рвётся. Внутри tmux сессия переживает обрыв.
-# Но перезапускать себя можно только на живом терминале: в неинтерактивном
-# запуске (cron, ssh -c, --repair по списку нод) это сломало бы всё.
+# На живом терминале подключаемся к ней сразу; без терминала (cron, ssh -c,
+# агент) сессия отсоединённая, а меню со stdin из канала остаётся как есть.
 guard() {
     RH_LIB_ONLY=1 bash -c '
         source "'"$ROOT"'/setup.sh"
@@ -1023,7 +1023,7 @@ guard() {
 }
 R=$(guard 'true')                      # stdout не терминал
 if grep -q "ПРОДОЛЖИЛ БЕЗ TMUX" <<< "$R" && ! grep -q "УШЁЛ В TMUX" <<< "$R"; then
-    ok "без терминала себя не перезапускает"
+    ok "меню без терминала в tmux не уходит"
 else
     bad "в неинтерактивном запуске лезет в tmux:"; sed 's/^/      /' <<< "$R"
 fi
@@ -1033,6 +1033,83 @@ else bad "плодит сессии tmux внутри tmux"; fi
 R=$(guard 'RH_NO_TMUX=1')
 if ! grep -q "УШЁЛ В TMUX" <<< "$R"; then ok "RH_NO_TMUX отключает перезапуск"
 else bad "RH_NO_TMUX не работает"; fi
+
+# Настоящий tmux: запуск без терминала с файлом ответов
+if ! command -v tmux >/dev/null 2>&1; then
+    printf '  — tmux не установлен, пропускаю\n'
+else
+    TD=$(mktemp -d); mkdir "$TD/run" "$TD/sock" "$TD/a b"
+    cat > "$TD/a b/setup.sh" <<GUARD
+RH_LIB_ONLY=1; source "$ROOT/setup.sh"; RH_LIB_ONLY=""
+RH_RUN_ROOT="$TD/run"; RH_LOCK="$TD/lock"
+rh_session_guard "\$@"; rh_take_lock
+source "$TD/body"
+GUARD
+    : > "$TD/a b/node it's.conf"
+    dt() { ( export D="$TD/a b" T=1 M=1 P=1 CALLER=1 KEEP=1 TMUX_PANE=%0; cd "$TD/a b" && env -u TMUX -u STY TMUX_TMPDIR="$TD/sock" PEREM=$'дв а\n"x"' TERM=dumb "${DT[@]}" bash setup.sh "$@" ) </dev/null 2>&1; }
+    dtm() { env -u TMUX TMUX_TMPDIR="$TD/sock" tmux "$@"; }
+    DT=()
+    cat > "$TD/body" <<'BODY'
+echo "TMUX=${TMUX:+да} ПАРАМЕТР=$1 PWD=${PWD##*/} ENV=$PEREM"
+[[ -t 0 ]] && echo СПРОСИТ; read -r x || echo "stdin пуст"
+echo "в stderr" >&2; for i in {1..3000}; do echo "строка $i"; done
+exit 7
+BODY
+    RC=0; R=$(dt "node it's.conf") || RC=$?
+    [[ $RC -eq 7 ]] && ok "без терминала: код возврата установки сохраняется" || bad "без терминала: код $RC вместо 7"
+    if grep -q "TMUX=да ПАРАМЕТР=node it's.conf PWD=a b ENV=дв а" <<< "$R" && grep -q "stdin пуст" <<< "$R" && ! grep -q СПРОСИТ <<< "$R"; then
+        ok "без терминала: идёт в tmux с теми же параметрами, папкой и окружением, вопросов не ждёт"
+    else bad "без терминала: $(head -c 600 <<< "$R")"; fi
+    [[ $(grep -c '^строка ' <<< "$R") -eq 3000 ]] && grep -q "в stderr" <<< "$R" && grep -q 'attach -t node-setup' <<< "$R" \
+        && ok "без терминала: вывод доходит целиком, есть подсказка, как смотреть" || bad "вывод обрезан: $(grep -c '^строка ' <<< "$R") строк"
+    sleep 2
+    [[ -z "$(ls -A "$TD/run")" && -s "$TD/a b/setup.sh" ]] && ! dtm has-session -t =node-setup 2>/dev/null && grep -q '^node-setup-done-' <<< "$(dtm ls 2>&1)" \
+        && ok "после установки файлов нет, отчёт ждёт в своём окне, имя свободно" || bad "остались следы: $(ls -A "$TD/run"; dtm ls 2>&1)"
+    dtm kill-server
+    echo 'exit 0' > "$TD/body"; RC=0; dt --repair >/dev/null || RC=$?
+    [[ $RC -eq 0 ]] && ok "--repair без терминала возвращает 0" || bad "--repair: код $RC"
+    sleep 2; [[ -z "$(ls -A "$TD/run")" ]] && ! dtm ls >/dev/null 2>&1 && ok "после --repair не остаётся ни файлов, ни окна" || bad "после --repair: $(ls -A "$TD/run"; dtm ls 2>&1)"
+    # Переменные одного запуска не достаются следующему через сервер tmux
+    echo 'echo "ЧУЖОЕ=${REMNA_SECRET:-нет}${NONINTERACTIVE:-}"' > "$TD/body"
+    DT=(NONINTERACTIVE=1 REMNA_SECRET=старый); R1=$(dt); DT=(); R=$(dt "node it's.conf")
+    grep -q 'ЧУЖОЕ=старый1' <<< "$R1" && grep -q 'ЧУЖОЕ=нет$' <<< "$R" && ! grep -q старый <<< "$(dtm show-environment -g 2>&1)" \
+        && ok "окружение одного запуска не переходит в следующий" || bad "окружение: $R1 / $R"
+    if command -v script >/dev/null 2>&1; then
+        # Настоящий терминал: своё окружение доходит, чужое нет
+        echo 'echo "ВИЖУ=$NEW-${REMNA_SECRET:-нет}-$1" > "'"$TD"'/seen"' > "$TD/body"
+        sleep 2   # прошлая сессия освобождает имя
+        ( cd "$TD/a b"; env -u TMUX -u STY TERM=xterm TMUX_TMPDIR="$TD/sock" NEW="а б" timeout 5 script -qec "bash setup.sh --x" /dev/null >/dev/null 2>&1 <<< $'\n' ) || true
+        [[ "$(cat "$TD/seen" 2>/dev/null)" == "ВИЖУ=а б-нет---x" ]] && ok "с терминалом окружение тоже своё" || bad "с терминалом: $(cat "$TD/seen" 2>&1)"
+    fi
+    dtm kill-server; sleep 0.5
+    # Служба, оставленная в фоне, конца не задерживает; медленный читатель код не портит
+    echo 'sleep 25 & for i in {1..30000}; do echo "строка $i"; done; exit 6' > "$TD/body"; T1=$SECONDS
+    R=$( { RC=0; dt "node it's.conf" || RC=$?; echo "код $RC" >&2; } 2>"$TD/rc" | { sleep 4; grep -c '^строка '; } )
+    [[ "$R" == 30000 && "$(tail -1 "$TD/rc")" == "код 6" && $(( SECONDS - T1 )) -lt 15 ]] \
+        && ok "фоновая служба и медленный читатель не портят конец" || bad "конец установки: $R строк, $(tail -1 "$TD/rc"), $(( SECONDS - T1 )) с"
+    dtm kill-server; sleep 0.5
+
+    # Связь оборвалась: установка доходит до конца, отчёт ждёт в окне
+    echo 'sleep 3; echo ОТЧЁТ; echo конец > "'"$TD"'/done"' > "$TD/body"
+    DT=(timeout -s KILL 1.5); dt "node it's.conf" >/dev/null || true; DT=()
+    for i in {1..40}; do sleep 0.5; [[ -e "$TD/done" && -z "$(ls -A "$TD/run")" ]] && break; done
+    sleep 0.5
+    [[ -e "$TD/done" ]] && grep -q ОТЧЁТ <<< "$(dtm capture-pane -p -t =node-setup: 2>&1)" \
+        && ok "обрыв связи установку не прерывает, отчёт остаётся в окне tmux" || bad "после обрыва: $(ls "$TD"; dtm ls 2>&1)"
+    # Имя занято окном с отчётом: новая установка идёт рядом, окно цело
+    echo 'exit 3' > "$TD/body"; RC=0; R=$(dt "node it's.conf") || RC=$?
+    [[ $RC -eq 3 ]] && grep -qE 'attach -t node-setup-[0-9]+' <<< "$R" && dtm has-session -t =node-setup 2>/dev/null \
+        && ok "окно с прошлым отчётом не мешает новой установке и не пропадает" || bad "занятое имя: код $RC, $R"
+    dtm kill-server 2>/dev/null; sleep 0.5
+    # Сессию закрыли посреди работы — это сбой, а не успех
+    echo 'sleep 30' > "$TD/body"; ( sleep 2; dtm kill-server ) & RC=0; R=$(dt "node it's.conf") || RC=$?
+    [[ $RC -eq 1 ]] && grep -q "закрылась до конца" <<< "$R" && ok "закрытая посреди работы сессия — это сбой" || bad "закрытая сессия: код $RC, $R"
+    # tmux не открылся — установка идёт без него
+    echo 'echo "TMUX=${TMUX:-нет}"; exit 5' > "$TD/body"; mkdir "$TD/bin"; printf '#!/bin/sh\nexit 1\n' > "$TD/bin/tmux"; chmod +x "$TD/bin/tmux"
+    DT=(PATH="$TD/bin:$PATH"); RC=0; R=$(dt "node it's.conf") || RC=$?
+    [[ $RC -eq 5 ]] && grep -q "TMUX=нет" <<< "$R" && ok "tmux не открылся — установка идёт без него" || bad "сломанный tmux: код $RC, $R"
+    rm -rf "$TD"
+fi
 
 # Два установщика на одном сервере — это два apt и два перезапуска sshd.
 if ! command -v flock >/dev/null 2>&1; then
@@ -2025,6 +2102,31 @@ if command -v flock >/dev/null 2>&1; then
     [[ $L == 1 && "$(ps -o stat= -p "$(cat "$KD/spin")" 2>/dev/null)" =~ ^(Z.*)?$ ]] && ok "оборванный запуск не оставляет замок и анимацию" || bad "после обрыва остались замок или анимация"
 fi
 rm -rf "$KD"
+
+# --------------------------------------------------------------------------
+head_ "39. Права новых файлов, флаги Psiphon, nginx.conf"
+# --------------------------------------------------------------------------
+R=$(umask 077; RH_LIB_ONLY=1 bash -c 'source "'"$ROOT"'/setup.sh"; umask' 2>&1)
+[[ "$R" == 0022 ]] && ok "запуск из оболочки с umask 077 не закрывает новые файлы от служб" || bad "umask после запуска: $R"
+PS=$(mktemp -d)
+printf '#!/bin/bash\necho "ФЛАГИ $*" > "%s/args"\n' "$PS" > "$PS/install"
+RH_LIB_ONLY=1 PSIPHON_REGION=DE bash -c '
+    source "'"$ROOT"'/setup.sh"; SETUP_LOG=/dev/null; PSIPHON_REGION=DE
+    docker() { :; }; psiphon_active() { return 1; }
+    curl() { local o; while (( $# )); do [[ "$1" == -o ]] && o="$2"; shift; done; cp "'"$PS"'/install" "$o"; }
+    comp_psiphon' >/dev/null 2>&1 || true
+R=$(cat "$PS/args" 2>/dev/null)
+[[ "$R" == *"--socks --no-http"*"--region DE"* ]] && ok "Psiphon ставится с SOCKS5 (--socks)" || bad "флаги Psiphon: $R"
+rm -rf "$PS"
+NC=$(mktemp -d); mkdir "$NC/conf.d"
+stock() { printf 'worker_processes auto;\nevents {\n\tworker_connections 768;\n}\nhttp {\n\t# server_tokens off;\n\tssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3; # Dropping SSLv3\n}\n' > "$NC/nginx.conf"; }
+tune() { RH_LIB_ONLY=1 NGINX_CONF="$NC/nginx.conf" bash -c 'source "'"$ROOT"'/setup.sh"; nginx_tune_limits "'"$NC"'/bak"; nginx_tune_limits "'"$NC"'/bak2"' 2>&1; }
+stock; tune
+grep -qE '^\sserver_tokens off;$' "$NC/nginx.conf" && grep -qE '^\sssl_protocols TLSv1\.2 TLSv1\.3; # Dropping' "$NC/nginx.conf" && [[ $(grep -c rlimit "$NC/nginx.conf") -eq 1 ]] \
+    && ok "nginx.conf: версия скрыта, только TLS 1.2 и 1.3" || bad "nginx.conf: $(cat "$NC/nginx.conf")"
+stock; echo 'server_tokens off;' > "$NC/conf.d/my.conf"; tune
+grep -q '# server_tokens off;' "$NC/nginx.conf" && ok "своя строка server_tokens в conf.d не дублируется" || bad "server_tokens задвоен"
+rm -rf "$NC"
 
 # --------------------------------------------------------------------------
 head_ "30. shellcheck (если установлен)"
